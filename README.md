@@ -61,6 +61,18 @@ export SCHEDULER_BOT_TOKEN='твой_токен'
 
 Docker Engine и Compose plugin установи по [официальной инструкции для Ubuntu](https://docs.docker.com/engine/install/ubuntu/). Проверка на сервере: `sudo docker version` и `sudo docker compose version`.
 
+### Если VPS не видит Telegram: Cloudflare Worker
+
+На текущем VPS исходящее соединение с `api.telegram.org` блокируется, поэтому боту нужен доступный посредник. В репозитории лежит код [Worker](cloudflare-worker/worker.js). Он принимает только запросы с токеном твоего бота, пересылает их в Telegram и поддерживает `/health` для проверки связи. Токен проходит через твой аккаунт Cloudflare; в коде и GitHub его нет. Бесплатного тарифа Workers для обычной нагрузки этого бота достаточно.
+
+1. В [Cloudflare Dashboard](https://dash.cloudflare.com/) открой **Workers & Pages → Create application → Create Worker → Deploy**. Выбери имя, например `scheduler-telegram`.
+2. Открой созданный Worker, нажми **Edit code**, замени шаблон всем содержимым `cloudflare-worker/worker.js` и нажми **Deploy**. В PowerShell содержимое файла можно скопировать командой `Get-Content -Raw .\cloudflare-worker\worker.js | Set-Clipboard`.
+3. В Worker открой **Settings → Variables and Secrets → Add**, выбери тип **Secret**, имя **`BOT_TOKEN`**, значение — тот же токен, что в `.env`. Нажми **Deploy**. Токен не присылай в чат и не добавляй в GitHub.
+4. Скопируй URL вида `https://scheduler-telegram.<твой-subdomain>.workers.dev`. Открой `<URL>/health` в браузере: должен появиться `OK`. Если нет, проверь Secret и код Worker.
+5. В `/root/scheduler/.env` на VPS добавь строку `SCHEDULER_TELEGRAM_PROXY_URL=https://...workers.dev` без кавычек и без `/health`. Сохрани файл и оставь права `chmod 600 /root/scheduler/.env`. Затем запусти **Actions → Deploy bot to VPS → Run workflow** или сделай push в `main`.
+
+Локальному боту Worker не нужен: если `SCHEDULER_TELEGRAM_PROXY_URL` не задан, запросы идут напрямую. Worker требует `Authorization` с токеном, поэтому его URL сам по себе не даёт доступа к боту.
+
 Если проекта ещё нет на VPS, подключись к нему по SSH и создай папки:
 
 ```bash
@@ -127,7 +139,7 @@ sudo docker compose start bot
 
 ### Автоматический deploy через GitHub Actions
 
-Workflow лежит в `.github/workflows/deploy.yml`. Каждый push в `main` запускает обновление; его также можно запустить вручную во вкладке **Actions**. Сначала workflow проверяет SSH и исходящее соединение VPS с `api.telegram.org:443`. Если Telegram недоступен, deploy завершится ошибкой до копирования файлов и остановки контейнера. Затем GitHub Actions по SSH копирует код на VPS, собирает Docker-образ, останавливает старый контейнер, сохраняет копию SQLite и запускает новый. `.env` и `data/` на сервере не перезаписываются. Для этого проекта в workflow указан VPS `135.106.198.85` и каталог `/root/scheduler`; если IP изменится, поправь `HostName` в workflow.
+Workflow лежит в `.github/workflows/deploy.yml`. Каждый push в `main` запускает обновление; его также можно запустить вручную во вкладке **Actions**. Сначала workflow проверяет SSH и исходящее соединение VPS с Telegram: напрямую либо через `/health` твоего Worker, если `SCHEDULER_TELEGRAM_PROXY_URL` указан в серверном `.env`. Если маршрут недоступен, deploy завершится ошибкой до копирования файлов и остановки контейнера. Затем GitHub Actions по SSH копирует код на VPS, собирает Docker-образ, останавливает старый контейнер, сохраняет копию SQLite и запускает новый. `.env` и `data/` на сервере не перезаписываются. Для этого проекта в workflow указан VPS `135.106.198.85` и каталог `/root/scheduler`; если IP изменится, поправь `HostName` в workflow.
 
 **Первый раз подготовь сервер:** установи Docker по инструкции выше и `rsync` командой `apt install -y rsync`, создай `/root/scheduler/data`, перенеси туда актуальную базу, создай `/root/scheduler/.env` с `SCHEDULER_BOT_TOKEN` и выполни `chmod 600 /root/scheduler/.env`. До первого push запускать контейнер вручную необязательно.
 
@@ -175,6 +187,7 @@ git push
 | Переменная | Назначение |
 | --- | --- |
 | `SCHEDULER_BOT_TOKEN` | Обязательный токен Telegram-бота |
+| `SCHEDULER_TELEGRAM_PROXY_URL` | Необязательный HTTPS-адрес своего Cloudflare Worker; нужен на VPS с заблокированным Telegram |
 | `SPRING_DATASOURCE_URL` | JDBC URL SQLite; локально `jdbc:sqlite:scheduler.db`, в Compose `jdbc:sqlite:/app/data/scheduler.db` |
 
 Время напоминаний и отметок показывается по Москве. После успешной отправки бот сохраняет дату, чтобы не отправлять то же напоминание повторно. Если процесс остановится между отправкой и сохранением даты, возможен повтор. Если VPS был выключен больше двух часов после запланированного времени, старое сообщение бот пропустит. Без пар и без отдельного времени для дня сообщение не отправляется.

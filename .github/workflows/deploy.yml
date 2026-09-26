@@ -58,10 +58,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Проверяем сеть без токена до копирования файлов и остановки контейнера.
+          # Проверяем выбранный маршрут до копирования файлов и остановки контейнера.
           ssh scheduler-vps 'echo SSH_OK'
-          if ! ssh scheduler-vps 'curl -4 --silent --show-error --output /dev/null --connect-timeout 7 --max-time 12 https://api.telegram.org'; then
-            echo 'VPS не может подключиться к api.telegram.org:443. Проверь исходящий маршрут у хостинга.' >&2
+          if ! ssh scheduler-vps '
+            set -eu
+            proxy_url=$(sed -n "s/^SCHEDULER_TELEGRAM_PROXY_URL=//p" /root/scheduler/.env | head -n 1)
+            if [ -n "$proxy_url" ]; then
+              endpoint="${proxy_url%/}/health"
+            else
+              endpoint=https://api.telegram.org
+            fi
+            curl -4 --fail --silent --show-error --output /dev/null \
+              --connect-timeout 7 --max-time 20 "$endpoint"
+          '; then
+            echo 'VPS не может подключиться к выбранному маршруту Telegram. Проверь адрес Worker и его BOT_TOKEN.' >&2
             exit 1
           fi
 

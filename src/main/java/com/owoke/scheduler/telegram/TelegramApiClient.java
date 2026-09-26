@@ -28,12 +28,10 @@ public class TelegramApiClient {
 
     /** Читаем события через long polling: Telegram может держать запрос до 20 секунд. */
     public JsonNode getUpdates(long offset) throws Exception {
-        String url = "https://api.telegram.org/bot" + properties.token()
-                + "/getUpdates?timeout=20&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D"
+        String query = "?timeout=20&allowed_updates=%5B%22message%22%2C%22callback_query%22%5D"
                 + "&offset=" + offset;
 
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
+        HttpRequest request = requestBuilder("getUpdates", query)
                 .timeout(Duration.ofSeconds(30))
                 .GET()
                 .build();
@@ -99,9 +97,7 @@ public class TelegramApiClient {
     }
 
     private JsonNode post(String method, String form) throws Exception {
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create("https://api.telegram.org/bot"
-                        + properties.token() + "/" + method))
+        HttpRequest request = requestBuilder(method, "")
                 .timeout(Duration.ofSeconds(10))
                 .header("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
                 .POST(HttpRequest.BodyPublishers.ofString(form, StandardCharsets.UTF_8))
@@ -111,6 +107,19 @@ public class TelegramApiClient {
                 request, HttpResponse.BodyHandlers.ofString());
 
         return parseResponse(method, response);
+    }
+
+    /** При использовании Worker токен передаётся в заголовке, а не в URL запроса к нему. */
+    private HttpRequest.Builder requestBuilder(String method, String query) {
+        String baseUrl = properties.useProxy()
+                ? properties.proxyUrl()
+                : "https://api.telegram.org/bot" + properties.token();
+        HttpRequest.Builder builder = HttpRequest.newBuilder()
+                .uri(URI.create(baseUrl + "/" + method + query));
+        if (properties.useProxy()) {
+            builder.header("Authorization", "Bearer " + properties.token());
+        }
+        return builder;
     }
 
     private JsonNode parseResponse(String method, HttpResponse<String> response) throws Exception {
