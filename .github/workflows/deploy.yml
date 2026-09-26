@@ -1,0 +1,82 @@
+name: Deploy bot to VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Workflow только читает репозиторий. Доступ к VPS даёт отдельный SSH-ключ.
+permissions:
+  contents: read
+
+concurrency:
+  group: scheduler-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Получить код
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Настроить SSH
+        shell: bash
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$VPS_SSH_KEY" || -z "$VPS_KNOWN_HOSTS" ]]; then
+            echo 'Добавь secrets VPS_SSH_KEY и VPS_KNOWN_HOSTS в настройках GitHub.' >&2
+            exit 1
+          fi
+          install -m 700 -d "$HOME/.ssh"
+          printf '%s\n' "$VPS_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          chmod 600 "$HOME/.ssh/id_ed25519"
+          printf '%s\n' "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+          chmod 600 "$HOME/.ssh/known_hosts"
+          cat > "$HOME/.ssh/config" <<EOF
+          Host scheduler-vps
+            HostName 135.106.198.85
+            User root
+            IdentityFile $HOME/.ssh/id_ed25519
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking yes
+          EOF
+          chmod 600 "$HOME/.ssh/config"
+
+      - name: Перенести исходники
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh scheduler-vps 'mkdir -p /root/scheduler/src'
+          # --delete действует только внутри src: старые классы не останутся на сервере.
+          rsync -az --delete src/ scheduler-vps:/root/scheduler/src/
+          rsync -az pom.xml Dockerfile compose.yaml .dockerignore .env.example \
+            scheduler-vps:/root/scheduler/
+
+      - name: Пересобрать и запустить бота
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh scheduler-vps '
+            set -eu
+            cd /root/scheduler
+            test -s .env || { echo "На VPS нет настроенного .env" >&2; exit 1; }
+            mkdir -p data
+            chown -R 10001:10001 data
+            # Сначала собираем образ, пока старая версия бота продолжает работать.
+            docker compose build
+            docker compose stop bot
+            trap "docker compose start bot >/dev/null 2>&1 || true" EXIT
+            if [ -f data/scheduler.db ]; then
+              cp -p data/scheduler.db "data/scheduler-backup-$(date -u +%Y%m%d-%H%M%S).db"
+            fi
+            docker compose up -d --no-build
+            trap - EXIT
+            docker compose ps
+          '

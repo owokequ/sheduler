@@ -1,0 +1,12 @@
+.git
+.gitignore
+.env
+.env.*
+.idea
+.vscode
+target
+data
+*.db
+*.db-shm
+*.db-wal
+HELP.md

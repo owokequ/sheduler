@@ -1,0 +1,1 @@
+ALTER TABLE bot_ui_state ADD COLUMN inline_ui INTEGER NOT NULL DEFAULT 0;
