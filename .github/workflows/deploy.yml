@@ -49,6 +49,17 @@ jobs:
           EOF
           chmod 600 "$HOME/.ssh/config"
 
+      - name: Проверить доступ VPS к Telegram
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Проверяем сеть без токена до копирования файлов и остановки контейнера.
+          ssh scheduler-vps 'echo SSH_OK'
+          if ! ssh scheduler-vps 'curl -4 --silent --show-error --output /dev/null --connect-timeout 7 --max-time 12 https://api.telegram.org'; then
+            echo 'VPS не может подключиться к api.telegram.org:443. Проверь исходящий маршрут у хостинга.' >&2
+            exit 1
+          fi
+
       - name: Перенести исходники
         shell: bash
         run: |

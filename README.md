@@ -127,7 +127,7 @@ sudo docker compose start bot
 
 ### Автоматический deploy через GitHub Actions
 
-Workflow лежит в `.github/workflows/deploy.yml`. Каждый push в `main` запускает обновление; его также можно запустить вручную во вкладке **Actions**. GitHub Actions по SSH копирует код на VPS, собирает Docker-образ, останавливает старый контейнер, сохраняет копию SQLite и запускает новый. `.env` и `data/` на сервере не перезаписываются. Для этого проекта в workflow указан VPS `135.106.198.85` и каталог `/root/scheduler`; если IP изменится, поправь `HostName` в workflow.
+Workflow лежит в `.github/workflows/deploy.yml`. Каждый push в `main` запускает обновление; его также можно запустить вручную во вкладке **Actions**. Сначала workflow проверяет SSH и исходящее соединение VPS с `api.telegram.org:443`. Если Telegram недоступен, deploy завершится ошибкой до копирования файлов и остановки контейнера. Затем GitHub Actions по SSH копирует код на VPS, собирает Docker-образ, останавливает старый контейнер, сохраняет копию SQLite и запускает новый. `.env` и `data/` на сервере не перезаписываются. Для этого проекта в workflow указан VPS `135.106.198.85` и каталог `/root/scheduler`; если IP изменится, поправь `HostName` в workflow.
 
 **Первый раз подготовь сервер:** установи Docker по инструкции выше и `rsync` командой `apt install -y rsync`, создай `/root/scheduler/data`, перенеси туда актуальную базу, создай `/root/scheduler/.env` с `SCHEDULER_BOT_TOKEN` и выполни `chmod 600 /root/scheduler/.env`. До первого push запускать контейнер вручную необязательно.
 
