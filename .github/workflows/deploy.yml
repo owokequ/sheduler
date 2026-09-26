@@ -34,8 +34,13 @@ jobs:
             exit 1
           fi
           install -m 700 -d "$HOME/.ssh"
-          printf '%s\n' "$VPS_SSH_KEY" > "$HOME/.ssh/id_ed25519"
+          # Буфер обмена Windows иногда добавляет CRLF; OpenSSH ожидает обычные LF.
+          printf '%s\n' "$VPS_SSH_KEY" | sed 's/\r$//' > "$HOME/.ssh/id_ed25519"
           chmod 600 "$HOME/.ssh/id_ed25519"
+          if ! ssh-keygen -y -P '' -f "$HOME/.ssh/id_ed25519" >/dev/null 2>&1; then
+            echo 'VPS_SSH_KEY должен содержать полный приватный OpenSSH-ключ (файл scheduler_ci, не scheduler_ci.pub).' >&2
+            exit 1
+          fi
           printf '%s\n' "$VPS_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
           chmod 600 "$HOME/.ssh/known_hosts"
           cat > "$HOME/.ssh/config" <<EOF
