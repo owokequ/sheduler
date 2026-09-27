@@ -90,7 +90,7 @@ jobs:
         run: |
           set -euo pipefail
           ssh scheduler-vps '
-            set -eu
+            set -euo pipefail
             cd /root/scheduler
             test -s .env || { echo "На VPS нет настроенного .env" >&2; exit 1; }
             mkdir -p data
@@ -110,9 +110,18 @@ jobs:
               if docker image inspect "$old_image" >/dev/null 2>&1; then
                 docker image tag "$old_image" "$rollback_tag"
               else
-                # A previous build may have removed the image still used by the running container.
-                # Remove the runtime token from the local rollback image config.
-                docker commit --change "ENV SCHEDULER_BOT_TOKEN=" "$old_container" "$rollback_tag" >/dev/null
+                # A previous build may have removed the image layers used by the running container.
+                # Export its filesystem without runtime environment variables or mounted SQLite data.
+                # Import reconstructs the runtime metadata from Dockerfile; compose supplies .env on restart.
+                docker export "$old_container" | docker import \
+                  --change "WORKDIR /app" \
+                  --change "USER 10001:10001" \
+                  --change "ENV TZ=Europe/Moscow" \
+                  --change "ENV JAVA_HOME=/opt/java/openjdk" \
+                  --change "ENV PATH=/opt/java/openjdk/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+                  --change "ENV LANG=en_US.UTF-8" \
+                  --change "ENTRYPOINT [\"/opt/java/openjdk/bin/java\", \"-jar\", \"/app/bot.jar\"]" \
+                  - "$rollback_tag" >/dev/null
               fi
             fi
             # Собираем новый образ, пока старая версия бота продолжает работать.
@@ -148,7 +157,7 @@ jobs:
               container=$(docker compose ps -q bot || true)
               if [ -n "$container" ] && \
                  [ "$(docker inspect --format "{{.State.Running}}" "$container")" = true ] && \
-                 docker compose logs --no-color bot 2>&1 | grep -Fq "Started SchedulerApplication"; then
+                 docker compose logs --no-color bot 2>&1 | grep -F "Started SchedulerApplication" >/dev/null; then
                 started=true
                 break
               fi
