@@ -26,7 +26,7 @@ export default {
     if (request.headers.get("Authorization") !== `Bearer ${token}`) {
       return Response.json({ ok: false, description: "Unauthorized" }, { status: 401 });
     }
-    if (!/\/[A-Za-z][A-Za-z0-9_]*$/.test(url.pathname)
+    if (!/^\/[A-Za-z][A-Za-z0-9_]*$/.test(url.pathname)
         || !["GET", "POST"].includes(request.method)) {
       return Response.json({ ok: false, description: "Unsupported Bot API request" }, { status: 404 });
     }

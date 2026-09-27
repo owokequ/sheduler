@@ -215,7 +215,11 @@ public class TelegramUpdateHandler {
 
     private void handleDeleteList(long userId, long chatId, long inputId, String text,
             BotUiState state) throws Exception {
-        int day = state.selectedDay();
+        Integer day = state.selectedDay();
+        if (day == null || day < 1 || day > 7) {
+            showDaySelect(userId, chatId, inputId);
+            return;
+        }
         if (TelegramKeyboards.BACK.equals(text)) {
             showDay(userId, chatId, inputId, day, null);
             return;
@@ -226,7 +230,16 @@ public class TelegramUpdateHandler {
             showDeleteList(userId, chatId, inputId, day);
             return;
         }
-        Lesson lesson = lessons.get(index - 1);
+        showDeleteChoice(userId, chatId, inputId, day, lessons.get(index - 1).id());
+    }
+
+    private void showDeleteChoice(long userId, long chatId, long inputId, int day, long lessonId)
+            throws Exception {
+        Lesson lesson = timetable.findLesson(userId, lessonId).orElse(null);
+        if (lesson == null || lesson.dayOfWeek() != DayOfWeek.of(day)) {
+            showDeleteList(userId, chatId, inputId, day);
+            return;
+        }
         show(userId, chatId, inputId, "Удалить пару «" + lesson.subject() + "»?",
                 TelegramKeyboards.confirmDelete(), BotScreen.DELETE_CONFIRM, day,
                 lesson.id(), null);
@@ -517,9 +530,6 @@ public class TelegramUpdateHandler {
         if (emoji != null && !text.startsWith(emoji)) {
             text = emoji + " " + text;
         }
-        if (text.length() > 4000) {
-            text = text.substring(0, 3970) + "\n… Показаны не все пары.";
-        }
         BotUiState previous = uiStates.find(userId);
         // Пользователям старой версии один раз скрываем клавиатуру под полем ввода.
         if (!previous.inlineUi() && previous.screenMessageId() != null) {
@@ -589,6 +599,30 @@ public class TelegramUpdateHandler {
         }
         // Игнорируем кнопки со старых экранов: их контекст уже мог измениться.
         if (state.screenMessageId() == null || state.screenMessageId() != messageId) {
+            return;
+        }
+        if (state.screen() == BotScreen.DELETE_LIST
+                && (data.startsWith("delete_lesson:") || data.startsWith("pick:"))) {
+            Integer day = state.selectedDay();
+            if (day == null || day < 1 || day > 7) {
+                showDaySelect(userId, chatId, 0);
+                return;
+            }
+            if (data.startsWith("pick:")) {
+                // Старые кнопки содержат позицию, которая могла уже измениться.
+                showDeleteList(userId, chatId, 0, day);
+                return;
+            }
+            try {
+                long lessonId = Long.parseLong(data.substring("delete_lesson:".length()));
+                if (lessonId > 0) {
+                    showDeleteChoice(userId, chatId, 0, day, lessonId);
+                    return;
+                }
+            } catch (NumberFormatException e) {
+                // Некорректный или устаревший callback обновит текущий список.
+            }
+            showDeleteList(userId, chatId, 0, day);
             return;
         }
         String text = TelegramKeyboards.callbackText(data);

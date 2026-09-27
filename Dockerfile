@@ -4,7 +4,7 @@ WORKDIR /workspace
 COPY pom.xml ./
 RUN mvn -q -DskipTests dependency:go-offline
 COPY src ./src
-RUN mvn -q -DskipTests package
+RUN mvn -q verify
 
 # Боту не нужен HTTP-порт: он сам обращается к Telegram через long polling.
 FROM eclipse-temurin:21-jre-noble

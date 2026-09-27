@@ -48,7 +48,7 @@ public class TelegramApiClient {
 
     public long sendMessage(long chatId, String text, Map<String, Object> replyMarkup) throws Exception {
         String form = "chat_id=" + chatId
-                + "&text=" + URLEncoder.encode(text, StandardCharsets.UTF_8);
+                + "&text=" + URLEncoder.encode(TelegramText.limit(text), StandardCharsets.UTF_8);
         if (replyMarkup != null) {
             form += "&reply_markup=" + URLEncoder.encode(
                     jsonMapper.writeValueAsString(replyMarkup), StandardCharsets.UTF_8);
@@ -59,7 +59,7 @@ public class TelegramApiClient {
     public void editMessageText(long chatId, long messageId, String text,
             Map<String, Object> inlineKeyboard) throws Exception {
         String form = "chat_id=" + chatId + "&message_id=" + messageId
-                + "&text=" + URLEncoder.encode(text, StandardCharsets.UTF_8)
+                + "&text=" + URLEncoder.encode(TelegramText.limit(text), StandardCharsets.UTF_8)
                 + "&reply_markup=" + URLEncoder.encode(
                         jsonMapper.writeValueAsString(inlineKeyboard), StandardCharsets.UTF_8);
         try {
@@ -125,12 +125,12 @@ public class TelegramApiClient {
     private JsonNode parseResponse(String method, HttpResponse<String> response) throws Exception {
         JsonNode body = jsonMapper.readTree(response.body());
         if (response.statusCode() != 200) {
-            throw new IllegalStateException(method + ": HTTP " + response.statusCode()
-                    + " — " + body.path("description").asString());
+            throw new TelegramApiException(method, response.statusCode(),
+                    body.path("description").asString());
         }
         if (!body.path("ok").asBoolean()) {
-            throw new IllegalStateException("Telegram " + method + ": "
-                    + body.path("description").asString());
+            throw new TelegramApiException(method, body.path("error_code").asInt(),
+                    body.path("description").asString());
         }
         return body;
     }

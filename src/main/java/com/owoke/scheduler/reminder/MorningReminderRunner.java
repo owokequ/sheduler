@@ -1,11 +1,12 @@
 package com.owoke.scheduler.reminder;
 
+import java.time.Clock;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.LocalTime;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
@@ -22,36 +23,46 @@ public class MorningReminderRunner {
     private final ReminderSettingsRepository settings;
     private final MorningReminderService reminders;
     private final TelegramApiClient telegram;
+    private final Clock clock;
 
+    @Autowired
     public MorningReminderRunner(ReminderSettingsRepository settings,
             MorningReminderService reminders, TelegramApiClient telegram) {
+        this(settings, reminders, telegram, Clock.system(MorningReminderService.MOSCOW));
+    }
+
+    MorningReminderRunner(ReminderSettingsRepository settings,
+            MorningReminderService reminders, TelegramApiClient telegram, Clock clock) {
         this.settings = settings;
         this.reminders = reminders;
         this.telegram = telegram;
+        this.clock = clock;
     }
 
     @Scheduled(initialDelay = 10_000, fixedDelay = 60_000)
     public void sendDueReminders() {
-        // last_sent_date не даёт отправить одно напоминание дважды после рестарта.
-        LocalDateTime now = LocalDateTime.now(MorningReminderService.MOSCOW);
+        // Журнал по дате расписания не даёт отправить напоминание дважды после рестарта.
+        LocalDateTime now = LocalDateTime.now(clock);
         LocalDate today = now.toLocalDate();
         for (ReminderSettings choice : settings.enabled()) {
             try {
-                if (today.equals(choice.lastSentDate())) {
-                    continue;
+                // Отправка для завтрашней пары может быть сегодня, для вчерашней — после полуночи.
+                for (LocalDate scheduleDate = today.minusDays(1);
+                        !scheduleDate.isAfter(today.plusDays(1));
+                        scheduleDate = scheduleDate.plusDays(1)) {
+                    if (settings.wasSent(choice.userId(), scheduleDate)) {
+                        continue;
+                    }
+                    LocalDateTime due = reminders.sendDateTime(choice.userId(), scheduleDate)
+                            .orElse(null);
+                    // Если сервер долго был выключен, старое сообщение уже бесполезно.
+                    if (due == null || now.isBefore(due) || now.isAfter(due.plusHours(2))) {
+                        continue;
+                    }
+                    telegram.sendMessage(choice.userId(), reminders.today(choice.userId(), scheduleDate),
+                            TelegramKeyboards.morningTrip(today));
+                    settings.markSent(choice.userId(), scheduleDate);
                 }
-                LocalTime sendTime = reminders.sendTime(choice.userId(), today).orElse(null);
-                if (sendTime == null) {
-                    continue;
-                }
-                LocalDateTime due = today.atTime(sendTime);
-                // Если сервер долго был выключен, старое утреннее сообщение уже бесполезно.
-                if (now.isBefore(due) || now.isAfter(due.plusHours(2))) {
-                    continue;
-                }
-                telegram.sendMessage(choice.userId(), reminders.today(choice.userId(), today),
-                        TelegramKeyboards.morningTrip(today));
-                settings.markSent(choice.userId(), today);
             } catch (Exception e) {
                 log.error("Не удалось отправить утреннее сообщение пользователю {}",
                         choice.userId(), e);

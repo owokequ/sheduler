@@ -203,7 +203,7 @@ public final class TelegramKeyboards {
     }
 
     public static Map<String, Object> deleteList(List<Lesson> lessons) {
-        List<List<String>> rows = new ArrayList<>();
+        List<List<Map<String, String>>> rows = new ArrayList<>();
         for (int i = 0; i < lessons.size(); i++) {
             Lesson lesson = lessons.get(i);
             String label = (i + 1) + ". " + lesson.startTime().format(TIME)
@@ -211,10 +211,13 @@ public final class TelegramKeyboards {
             if (label.length() > 45) {
                 label = label.substring(0, 44) + "…";
             }
-            rows.add(List.of(label));
+            rows.add(List.of(Map.of("text", label,
+                    "callback_data", "delete_lesson:" + lesson.id())));
         }
-        rows.add(List.of(BACK, MENU));
-        return keyboard(rows);
+        rows.add(List.of(
+                Map.of("text", BACK, "callback_data", callbackData(BACK)),
+                Map.of("text", MENU, "callback_data", callbackData(MENU))));
+        return Map.of("inline_keyboard", rows);
     }
 
     public static Map<String, Object> confirmDelete() {

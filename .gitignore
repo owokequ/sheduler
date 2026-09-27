@@ -5,6 +5,7 @@ target/
 !**/src/test/**/target/
 !**/src/resources/db/
 
+.codex/
 
 
 ### STS ###

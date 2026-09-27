@@ -10,6 +10,7 @@ import java.util.Optional;
 
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 @Repository
 public class ReminderSettingsRepository {
@@ -77,9 +78,28 @@ public class ReminderSettingsRepository {
                 minutes, userId);
     }
 
+    public boolean wasSent(long userId, LocalDate date) {
+        Integer sent = jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM reminder_delivery
+                              WHERE user_id = ? AND schedule_date = ?)
+                """, Integer.class, userId, date.toString());
+        return sent != null && sent != 0;
+    }
+
+    @Transactional
     public void markSent(long userId, LocalDate date) {
-        jdbc.update("UPDATE reminder_settings SET last_sent_date = ? WHERE user_id = ?",
-                date.toString(), userId);
+        String scheduleDate = date.toString();
+        jdbc.update("""
+                INSERT OR IGNORE INTO reminder_delivery (user_id, schedule_date)
+                VALUES (?, ?)
+                """, userId, scheduleDate);
+        // Совместимость с существующим полем: оно хранит максимальную дату расписания.
+        jdbc.update("""
+                UPDATE reminder_settings
+                SET last_sent_date = CASE WHEN last_sent_date IS NULL OR last_sent_date < ?
+                                          THEN ? ELSE last_sent_date END
+                WHERE user_id = ?
+                """, scheduleDate, scheduleDate, userId);
     }
 
     private ReminderSettings map(ResultSet rs, int rowNum) throws SQLException {

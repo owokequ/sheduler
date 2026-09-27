@@ -7,6 +7,7 @@ import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.time.format.ResolverStyle;
 import java.util.List;
 import java.util.Optional;
 
@@ -20,7 +21,8 @@ import com.owoke.scheduler.timetable.TimetableService;
 @Service
 public class MorningReminderService {
     public static final ZoneId MOSCOW = ZoneId.of("Europe/Moscow");
-    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm");
+    private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm")
+            .withResolverStyle(ResolverStyle.STRICT);
 
     private final ReminderSettingsRepository settings;
     private final CommuteService commute;
@@ -82,16 +84,21 @@ public class MorningReminderService {
     }
 
     public Optional<LocalTime> sendTime(long userId, LocalDate date) {
-        // Настройка конкретного дня важнее правила «за два часа до первой пары».
+        return sendDateTime(userId, date).map(LocalDateTime::toLocalTime);
+    }
+
+    /** Дата здесь относится к паре, а время отправки может попасть на предыдущий день. */
+    public Optional<LocalDateTime> sendDateTime(long userId, LocalDate date) {
+        // Настройка конкретного дня важнее относительного времени до первой пары.
         Optional<LocalTime> dayTime = settings.dayTime(userId, date.getDayOfWeek());
         if (dayTime.isPresent()) {
-            return dayTime;
+            return dayTime.map(date::atTime);
         }
         List<Lesson> lessons = timetable.lessonsForDate(userId, date);
         if (lessons.isEmpty()) {
             return Optional.empty();
         }
-        return Optional.of(lessons.getFirst().startTime()
+        return Optional.of(date.atTime(lessons.getFirst().startTime())
                 .minusMinutes(settings.get(userId).leadMinutes()));
     }
 
@@ -122,7 +129,8 @@ public class MorningReminderService {
 
     public String clearDayTime(long userId, DayOfWeek day) {
         settings.clearDayTime(userId, day);
-        return dayName(day) + ": снова действует правило за два часа до первой пары.";
+        return dayName(day) + ": снова действует правило за "
+                + settings.get(userId).leadMinutes() + " мин до первой пары.";
     }
 
     public String setBuffer(long userId, String input) {

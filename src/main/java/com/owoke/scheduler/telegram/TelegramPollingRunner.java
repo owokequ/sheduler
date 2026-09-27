@@ -40,7 +40,15 @@ public class TelegramPollingRunner {
             JsonNode updates = api.getUpdates(offset);
             for (JsonNode update : updates) {
                 long updateId = update.path("update_id").asLong();
-                handler.handle(update);
+                try {
+                    handler.handle(update);
+                } catch (TelegramApiException e) {
+                    if (e.errorCode() != 403) {
+                        throw e;
+                    }
+                    // Получатель заблокировал бота: повтор не поможет и задержит всех.
+                    log.warn("Пропускаю update {}: Telegram запретил доставку ответа", updateId);
+                }
                 offset = updateId + 1;
                 botState.saveOffset(offset);
             }
