@@ -44,15 +44,18 @@ public class GroupService {
 
     public Optional<JoinRequest> pendingForUser(long userId) {
         return jdbc.query("""
-                SELECT r.id,r.group_id,g.name,r.user_id,r.status FROM group_request r
-                JOIN group_space g ON g.id=r.group_id WHERE r.user_id=? AND r.status='PENDING'
+                SELECT r.id,r.group_id,g.name,r.user_id,r.status,o.display_name FROM group_request r
+                JOIN group_space g ON g.id=r.group_id
+                LEFT JOIN timetable_owner o ON o.user_id=r.user_id
+                WHERE r.user_id=? AND r.status='PENDING'
                 """, (rs,n) -> request(rs), userId).stream().findFirst();
     }
 
     public List<JoinRequest> pendingRequests(long ownerId) {
         return jdbc.query("""
-                SELECT r.id,r.group_id,g.name,r.user_id,r.status FROM group_request r
+                SELECT r.id,r.group_id,g.name,r.user_id,r.status,o.display_name FROM group_request r
                 JOIN group_space g ON g.id=r.group_id
+                LEFT JOIN timetable_owner o ON o.user_id=r.user_id
                 WHERE g.owner_user_id=? AND g.archived=0 AND r.status='PENDING' ORDER BY r.id
                 """, (rs,n) -> request(rs), ownerId);
     }
@@ -108,11 +111,17 @@ public class GroupService {
             throw new IllegalStateException("Ты уже в этой группе.");
         }
         jdbc.update("UPDATE group_request SET status='CANCELLED',decided_at=CURRENT_TIMESTAMP WHERE user_id=? AND status='PENDING'", userId);
+        String displayName = jdbc.query("SELECT display_name FROM timetable_owner WHERE user_id=?",
+                (rs, n) -> rs.getString(1), userId).stream().findFirst().orElse(null);
+        String key = GroupDisplayNames.key(displayName, userId);
+        boolean duplicate = pendingRequests(group.ownerUserId()).stream()
+                .anyMatch(existing -> GroupDisplayNames.key(existing.displayName(), existing.userId()).equals(key));
         jdbc.update("INSERT INTO group_request(group_id,user_id,status) VALUES(?,?,'PENDING')", group.id(), userId);
         long requestId = jdbc.queryForObject("SELECT MAX(id) FROM group_request", Long.class);
-        queue(group.ownerUserId(), "Заявка в группу «" + group.name() + "» от пользователя " + userId + ".",
+        queue(group.ownerUserId(), "Заявка в группу «" + group.name() + "»: "
+                        + GroupDisplayNames.label(displayName, userId, duplicate) + ".",
                 "grp:a:" + requestId, "grp:r:" + requestId);
-        return new JoinRequest(requestId, group.id(), group.name(), userId, "PENDING");
+        return new JoinRequest(requestId, group.id(), group.name(), userId, "PENDING", displayName);
     }
 
     @Transactional
@@ -261,8 +270,9 @@ public class GroupService {
 
     private JoinRequest pendingOwned(long ownerId, long id) {
         return jdbc.query("""
-                SELECT r.id,r.group_id,g.name,r.user_id,r.status FROM group_request r
+                SELECT r.id,r.group_id,g.name,r.user_id,r.status,o.display_name FROM group_request r
                 JOIN group_space g ON g.id=r.group_id
+                LEFT JOIN timetable_owner o ON o.user_id=r.user_id
                 WHERE r.id=? AND r.status='PENDING' AND g.owner_user_id=? AND g.archived=0
                 """, (rs,n) -> request(rs), id, ownerId).stream().findFirst()
                 .orElseThrow(() -> new IllegalStateException("Заявка уже обработана или недоступна."));
@@ -318,6 +328,7 @@ public class GroupService {
     }
 
     private JoinRequest request(java.sql.ResultSet rs) throws java.sql.SQLException {
-        return new JoinRequest(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getLong(4), rs.getString(5));
+        return new JoinRequest(rs.getLong(1), rs.getLong(2), rs.getString(3), rs.getLong(4),
+                rs.getString(5), rs.getString(6));
     }
 }

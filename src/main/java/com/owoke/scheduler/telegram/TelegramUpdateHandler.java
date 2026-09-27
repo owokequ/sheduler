@@ -10,6 +10,7 @@ import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,6 +18,7 @@ import org.springframework.stereotype.Component;
 
 import com.owoke.scheduler.commute.CommuteService;
 import com.owoke.scheduler.group.GroupInfo;
+import com.owoke.scheduler.group.GroupDisplayNames;
 import com.owoke.scheduler.group.GroupService;
 import com.owoke.scheduler.group.JoinRequest;
 import com.owoke.scheduler.group.Member;
@@ -1015,11 +1017,19 @@ public class TelegramUpdateHandler {
                 requireOwnedGroup(userId, selection[0]);
                 long memberId = selection[1];
                 if (memberId <= 0) throw new IllegalArgumentException("Неверный ID участника.");
-                String action = data.startsWith("grp:kick:") ? "Исключить" : "Передать группу";
+                List<Member> members = groups.members(userId);
+                Member member = members.stream()
+                        .filter(candidate -> candidate.userId() == memberId && memberId != userId)
+                        .findFirst().orElseThrow(() -> new IllegalArgumentException("Участник не найден."));
+                Map<String, Long> names = memberNameCounts(members);
+                String name = GroupDisplayNames.label(member.displayName(), memberId,
+                        names.get(GroupDisplayNames.key(member.displayName(), memberId)) > 1);
+                String action = data.startsWith("grp:kick:")
+                        ? "Исключить участника «" : "Передать группу участнику «";
                 String target = data.startsWith("grp:kick:")
                         ? "grp:do_kick:" : "grp:do_transfer:";
                 confirmGroupAction(userId, chatId,
-                        action + " пользователю " + memberId + "?",
+                        action + name + "»?",
                         target + selection[0] + ":" + memberId);
             } else if (data.startsWith("grp:edit:") || data.startsWith("grp:view:")
                     || data.startsWith("grp:do_kick:") || data.startsWith("grp:do_transfer:")) {
@@ -1118,15 +1128,18 @@ public class TelegramUpdateHandler {
         GroupInfo group = groups.groupForUser(userId).orElseThrow();
         if (group.ownerUserId() != userId) throw new IllegalStateException();
         List<JoinRequest> requests = groups.pendingRequests(userId);
+        Map<String, Long> names = requestNameCounts(requests);
         int from = Math.min(offset, requests.size());
         int to = Math.min(from + 10, requests.size());
         StringBuilder text = new StringBuilder("Ожидают решения: ").append(requests.size());
         List<List<Map<String, String>>> rows = new ArrayList<>();
         for (JoinRequest request : requests.subList(from, to)) {
-            text.append("\nПользователь ").append(request.userId());
-            rows.add(List.of(Map.of("text", "✅ " + request.userId(),
+            String name = GroupDisplayNames.label(request.displayName(), request.userId(),
+                    names.get(GroupDisplayNames.key(request.displayName(), request.userId())) > 1);
+            text.append("\n").append(name);
+            rows.add(List.of(Map.of("text", "✅ " + name,
                             "callback_data", "grp:a:" + request.id()),
-                    Map.of("text", "❌ " + request.userId(),
+                    Map.of("text", "❌ " + name,
                             "callback_data", "grp:r:" + request.id())));
         }
         if (to < requests.size()) rows.add(groupRow("Далее →",
@@ -1140,24 +1153,27 @@ public class TelegramUpdateHandler {
 
     private void showMembers(long userId, long chatId, int offset) throws Exception {
         List<Member> members = groups.members(userId);
+        Map<String, Long> names = memberNameCounts(members);
         GroupInfo group = groups.groupForUser(userId).orElseThrow();
         int from = Math.min(offset, members.size());
         int to = Math.min(from + 8, members.size());
         StringBuilder text = new StringBuilder("Участники: ").append(members.size());
         List<List<Map<String, String>>> rows = new ArrayList<>();
         for (Member member : members.subList(from, to)) {
-            text.append("\n").append(member.displayName())
+            String name = GroupDisplayNames.label(member.displayName(), member.userId(),
+                    names.get(GroupDisplayNames.key(member.displayName(), member.userId())) > 1);
+            text.append("\n").append(name)
                     .append(" — ").append(roleName(member.role()));
             if (group.ownerUserId() == userId && member.userId() != userId) {
                 rows.add(List.of(Map.of("text", member.role() == Role.EDITOR
-                                ? "Читатель " + member.userId() : "Редактор " + member.userId(),
+                                ? "Читатель " + name : "Редактор " + name,
                                 "callback_data", (member.role() == Role.EDITOR
                                         ? "grp:view:" : "grp:edit:")
                                         + group.id() + ":" + member.userId()),
-                        Map.of("text", "Исключить " + member.userId(),
+                        Map.of("text", "Исключить " + name,
                                 "callback_data", "grp:kick:" + group.id()
                                         + ":" + member.userId())));
-                rows.add(groupRow("Передать старосту → " + member.userId(),
+                rows.add(groupRow("Передать старосту → " + name,
                         "grp:transfer:" + group.id() + ":" + member.userId()));
             }
         }
@@ -1168,5 +1184,17 @@ public class TelegramUpdateHandler {
         rows.add(groupRow("👥 Группа", "grp:back"));
         show(userId, chatId, 0, text.toString(), groupKeyboard(rows),
                 BotScreen.GROUP_MEMBERS, null, null, null);
+    }
+
+    private Map<String, Long> memberNameCounts(List<Member> members) {
+        return members.stream().collect(Collectors.groupingBy(
+                member -> GroupDisplayNames.key(member.displayName(), member.userId()),
+                Collectors.counting()));
+    }
+
+    private Map<String, Long> requestNameCounts(List<JoinRequest> requests) {
+        return requests.stream().collect(Collectors.groupingBy(
+                request -> GroupDisplayNames.key(request.displayName(), request.userId()),
+                Collectors.counting()));
     }
 }

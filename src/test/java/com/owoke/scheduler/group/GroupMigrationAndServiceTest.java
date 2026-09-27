@@ -90,6 +90,76 @@ class GroupMigrationAndServiceTest {
     }
 
     @Test
+    void joinRequestsExposeSavedNameAndNotifyOwnerWithoutRawId() {
+        String url = "jdbc:sqlite:" + directory.resolve("request-names.db");
+        migrate(url, null);
+        JdbcTemplate jdbc = jdbc(url);
+        new TimetableRepository(jdbc).registerOwner(101L, "Лиза", LocalDate.of(2026, 8, 31));
+        GroupService groups = new GroupService(jdbc);
+        GroupInfo group = groups.createGroup(OWNER, "ИКБО", ZoneId.of("Europe/Moscow"));
+
+        JoinRequest request = groups.requestJoin(101L, group.inviteToken());
+
+        assertEquals("Лиза", request.displayName());
+        assertEquals("Лиза", groups.pendingForUser(101L).orElseThrow().displayName());
+        assertEquals("Лиза", groups.pendingRequests(OWNER).getFirst().displayName());
+        assertEquals("Заявка в группу «ИКБО»: Лиза.", jdbc.queryForObject(
+                "SELECT message FROM group_notification_outbox WHERE callback_approve=?", String.class,
+                "grp:a:" + request.id()));
+    }
+
+    @Test
+    void migratedViewerWithoutOwnerRecordCanStillRequestAnotherGroup() {
+        String url = "jdbc:sqlite:" + directory.resolve("legacy-viewer-request.db");
+        migrate(url, "15");
+        JdbcTemplate jdbc = jdbc(url);
+        jdbc.update("INSERT INTO timetable_access(user_id,owner_user_id) VALUES(?,?)", 100L, OWNER);
+        migrate(url, null);
+        assertEquals(0, jdbc.queryForObject(
+                "SELECT COUNT(*) FROM timetable_owner WHERE user_id=100", Integer.class));
+        new TimetableRepository(jdbc).registerOwner(101L, "Новый староста", LocalDate.of(2026, 8, 31));
+        GroupService groups = new GroupService(jdbc);
+        GroupInfo group = groups.createGroup(101L, "Другая группа", ZoneId.of("Europe/Moscow"));
+
+        JoinRequest request = groups.requestJoin(100L, group.inviteToken());
+
+        assertNull(request.displayName());
+        assertNull(groups.pendingRequests(101L).getFirst().displayName());
+        assertEquals("Заявка в группу «Другая группа»: Пользователь.", notification(jdbc, request.id()));
+    }
+
+    @Test
+    void newNamesakeRequestNotificationAddsOnlyThatUsersId() {
+        String url = "jdbc:sqlite:" + directory.resolve("namesakes.db");
+        migrate(url, null);
+        JdbcTemplate jdbc = jdbc(url);
+        TimetableRepository timetable = new TimetableRepository(jdbc);
+        timetable.registerOwner(101L, "Лиза", LocalDate.of(2026, 8, 31));
+        timetable.registerOwner(102L, "  лИза  ", LocalDate.of(2026, 8, 31));
+        timetable.registerOwner(103L, "Игорь", LocalDate.of(2026, 8, 31));
+        timetable.registerOwner(104L, "Пользователь 104", LocalDate.of(2026, 8, 31));
+        timetable.registerOwner(105L, "  ", LocalDate.of(2026, 8, 31));
+        GroupService groups = new GroupService(jdbc);
+        GroupInfo group = groups.createGroup(OWNER, "ИКБО", ZoneId.of("Europe/Moscow"));
+
+        JoinRequest first = groups.requestJoin(101L, group.inviteToken());
+        JoinRequest namesake = groups.requestJoin(102L, group.inviteToken());
+        JoinRequest unique = groups.requestJoin(103L, group.inviteToken());
+        JoinRequest placeholder = groups.requestJoin(104L, group.inviteToken());
+        JoinRequest blank = groups.requestJoin(105L, group.inviteToken());
+
+        assertEquals("Заявка в группу «ИКБО»: Лиза.", notification(jdbc, first.id()));
+        assertEquals("Заявка в группу «ИКБО»: лИза (102).", notification(jdbc, namesake.id()));
+        assertEquals("Заявка в группу «ИКБО»: Игорь.", notification(jdbc, unique.id()));
+        assertEquals("Заявка в группу «ИКБО»: Пользователь.", notification(jdbc, placeholder.id()));
+        assertEquals("Заявка в группу «ИКБО»: Пользователь (105).", notification(jdbc, blank.id()));
+        assertEquals("Пользователь", GroupDisplayNames.base("Пользователь 103", 103L));
+        assertEquals("Пользователь", GroupDisplayNames.base("  пОлЬзОвАтЕлЬ   999  ", 103L));
+        assertEquals("Пользователь (103)", GroupDisplayNames.label("Пользователь 103", 103L, true));
+        assertEquals(GroupDisplayNames.key("  Лиза  ", 101L), GroupDisplayNames.key("лиза", 102L));
+    }
+
+    @Test
     void transferArchiveRestoreAndInviteRotationPreserveRolesAndSnapshots() {
         String url = "jdbc:sqlite:" + directory.resolve("lifecycle.db");
         migrate(url, null);
@@ -176,6 +246,11 @@ class GroupMigrationAndServiceTest {
     }
 
     private JdbcTemplate jdbc(String url) { return new JdbcTemplate(new DriverManagerDataSource(url)); }
+
+    private String notification(JdbcTemplate jdbc, long requestId) {
+        return jdbc.queryForObject("SELECT message FROM group_notification_outbox WHERE callback_approve=?",
+                String.class, "grp:a:" + requestId);
+    }
 
     private void migrate(String url, String target) {
         var config = Flyway.configure().dataSource(url, "", "").locations("classpath:db/migration");

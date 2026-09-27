@@ -16,6 +16,7 @@ import com.owoke.scheduler.commute.CommuteService;
 import com.owoke.scheduler.group.GroupService;
 import com.owoke.scheduler.group.GroupInfo;
 import com.owoke.scheduler.group.JoinRequest;
+import com.owoke.scheduler.group.Member;
 import com.owoke.scheduler.group.Role;
 import com.owoke.scheduler.reminder.MorningReminderService;
 import com.owoke.scheduler.timetable.TimetableService;
@@ -45,7 +46,7 @@ class TelegramGroupFlowTests {
     void invitationRegistersUserBeforeRequestAndShowsPendingGroup() throws Exception {
         String token = "0123456789abcdef0123456789abcdef";
         when(groups.requestJoin(10, token)).thenReturn(
-                new JoinRequest(4, 2, "Физики", 10, "PENDING"));
+                new JoinRequest(4, 2, "Физики", 10, "PENDING", "Аня"));
 
         message("/start g_" + token);
 
@@ -88,12 +89,117 @@ class TelegramGroupFlowTests {
     @Test
     void transferRequiresASecondCurrentScreenClick() throws Exception {
         when(groups.groupForUser(10)).thenReturn(Optional.of(group(8)));
+        when(groups.members(10)).thenReturn(List.of(
+                new Member(10, Role.OWNER, true, "Аня"),
+                new Member(20, Role.MEMBER, true, "Лиза")));
         callback("grp:transfer:8:20", 50);
 
         verify(groups, never()).transfer(anyLong(), anyLong());
         ArgumentCaptor<String> confirmation = ArgumentCaptor.forClass(String.class);
         verify(api).editMessageText(eq(10L), eq(50L), confirmation.capture(), anyMap());
-        assertThat(confirmation.getValue()).contains("Передать группу", "20");
+        assertThat(confirmation.getValue()).contains("Передать группу", "Лиза").doesNotContain("20");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void transferConfirmationDisambiguatesNamesakesButKeepsStableCallback() throws Exception {
+        when(groups.groupForUser(10)).thenReturn(Optional.of(group(8)));
+        when(groups.members(10)).thenReturn(List.of(
+                new Member(10, Role.OWNER, true, "Аня"),
+                new Member(20, Role.MEMBER, true, "Лиза"),
+                new Member(21, Role.MEMBER, true, "лиза")));
+
+        callback("grp:transfer:8:20", 50);
+
+        ArgumentCaptor<String> text = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Map<String, Object>> keyboard = ArgumentCaptor.forClass(Map.class);
+        verify(api).editMessageText(eq(10L), eq(50L), text.capture(), keyboard.capture());
+        var rows = (List<List<Map<String, String>>>) keyboard.getValue().get("inline_keyboard");
+        assertThat(text.getValue()).contains("Лиза (20)");
+        assertThat(rows.stream().flatMap(List::stream).map(button -> button.get("callback_data")))
+                .contains("grp:do_transfer:8:20");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void memberActionsShowNamesWhileKeepingUserIdsInCallbacks() throws Exception {
+        when(groups.groupForUser(10)).thenReturn(Optional.of(group(8)));
+        when(groups.members(10)).thenReturn(List.of(
+                new Member(10, Role.OWNER, true, "Аня"),
+                new Member(20, Role.MEMBER, true, "Лиза")));
+
+        callback("grp:members:8:0", 50);
+
+        ArgumentCaptor<String> text = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Map<String, Object>> keyboard = ArgumentCaptor.forClass(Map.class);
+        verify(api).editMessageText(eq(10L), eq(50L), text.capture(), keyboard.capture());
+        var rows = (List<List<Map<String, String>>>) keyboard.getValue().get("inline_keyboard");
+        var buttons = rows.stream().flatMap(List::stream).toList();
+        assertThat(text.getValue()).contains("Лиза —").doesNotContain("Пользователь 20");
+        assertThat(buttons).extracting(button -> button.get("text"))
+                .contains("Редактор Лиза", "Исключить Лиза", "Передать старосту → Лиза")
+                .doesNotContain("Редактор 20", "Исключить 20", "Передать старосту → 20");
+        assertThat(buttons).extracting(button -> button.get("callback_data"))
+                .contains("grp:edit:8:20", "grp:kick:8:20", "grp:transfer:8:20");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void duplicateMemberNamesAreDisambiguatedOnListAndButtons() throws Exception {
+        when(groups.groupForUser(10)).thenReturn(Optional.of(group(8)));
+        when(groups.members(10)).thenReturn(List.of(
+                new Member(10, Role.OWNER, true, "Аня"),
+                new Member(20, Role.MEMBER, true, "Лиза"),
+                new Member(21, Role.EDITOR, true, "лиза"),
+                new Member(22, Role.MEMBER, true, "Артём")));
+
+        callback("grp:members:8:0", 50);
+
+        ArgumentCaptor<String> text = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Map<String, Object>> keyboard = ArgumentCaptor.forClass(Map.class);
+        verify(api).editMessageText(eq(10L), eq(50L), text.capture(), keyboard.capture());
+        var rows = (List<List<Map<String, String>>>) keyboard.getValue().get("inline_keyboard");
+        var labels = rows.stream().flatMap(List::stream).map(button -> button.get("text")).toList();
+        assertThat(text.getValue()).contains("Лиза (20)", "лиза (21)", "Артём —");
+        assertThat(labels).contains("Редактор Лиза (20)", "Читатель лиза (21)",
+                "Исключить Артём").doesNotContain("Исключить Артём (22)");
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    void pendingRequestsShowNamesAndUseRequestIdsOnlyInCallbacks() throws Exception {
+        when(groups.groupForUser(10)).thenReturn(Optional.of(group(8)));
+        when(groups.pendingRequests(10)).thenReturn(List.of(
+                new JoinRequest(1, 8, "Физики", 20, "PENDING", "Лиза"),
+                new JoinRequest(2, 8, "Физики", 21, "PENDING", "лиза"),
+                new JoinRequest(3, 8, "Физики", 22, "PENDING", "Артём")));
+
+        callback("grp:requests:8:0", 50);
+
+        ArgumentCaptor<String> text = ArgumentCaptor.forClass(String.class);
+        ArgumentCaptor<Map<String, Object>> keyboard = ArgumentCaptor.forClass(Map.class);
+        verify(api).editMessageText(eq(10L), eq(50L), text.capture(), keyboard.capture());
+        var rows = (List<List<Map<String, String>>>) keyboard.getValue().get("inline_keyboard");
+        var buttons = rows.stream().flatMap(List::stream).toList();
+        assertThat(text.getValue()).contains("Лиза (20)", "лиза (21)", "Артём")
+                .doesNotContain("Пользователь 20");
+        assertThat(buttons).extracting(button -> button.get("text"))
+                .contains("✅ Лиза (20)", "❌ лиза (21)", "✅ Артём");
+        assertThat(buttons).extracting(button -> button.get("callback_data"))
+                .contains("grp:a:1", "grp:r:2", "grp:a:3");
+    }
+
+    @Test
+    void staleMemberButtonDoesNotOpenConfirmation() throws Exception {
+        when(groups.groupForUser(10)).thenReturn(Optional.of(group(8)));
+        when(groups.members(10)).thenReturn(List.of(new Member(10, Role.OWNER, true, "Аня")));
+
+        callback("grp:kick:8:20", 50);
+
+        ArgumentCaptor<String> text = ArgumentCaptor.forClass(String.class);
+        verify(api).editMessageText(eq(10L), eq(50L), text.capture(), anyMap());
+        assertThat(text.getValue()).contains("Действие устарело");
+        verify(groups, never()).kick(anyLong(), anyLong());
     }
 
     @Test
