@@ -97,12 +97,56 @@ jobs:
             chown -R 10001:10001 data
             # Сначала собираем образ, пока старая версия бота продолжает работать.
             docker compose build
-            docker compose stop bot
-            trap "docker compose start bot >/dev/null 2>&1 || true" EXIT
-            if [ -f data/scheduler.db ]; then
-              cp -p data/scheduler.db "data/scheduler-backup-$(date -u +%Y%m%d-%H%M%S).db"
+
+            old_container=$(docker compose ps -q bot || true)
+            old_image=""
+            image_ref=""
+            if [ -n "$old_container" ]; then
+              old_image=$(docker inspect --format "{{.Image}}" "$old_container")
+              image_ref=$(docker inspect --format "{{.Config.Image}}" "$old_container")
             fi
+            backup=""
+            rollback_tag="scheduler-bot:rollback-$(date -u +%Y%m%d-%H%M%S)"
+            if [ -n "$old_image" ]; then
+              docker image tag "$old_image" "$rollback_tag"
+            fi
+
+            rollback() {
+              docker compose stop bot >/dev/null 2>&1 || true
+              if [ -n "$backup" ] && [ -f "$backup" ]; then
+                cp -p "$backup" data/scheduler.db
+              fi
+              if [ -n "$old_image" ]; then
+                docker image tag "$rollback_tag" "$image_ref"
+                docker compose up -d --no-build || true
+              fi
+            }
+
+            docker compose stop bot
+            if [ -f data/scheduler.db ]; then
+              backup="data/scheduler-backup-$(date -u +%Y%m%d-%H%M%S).db"
+              cp -p data/scheduler.db "$backup"
+            fi
+            trap rollback EXIT
             docker compose up -d --no-build
+            started=false
+            attempt=0
+            while [ "$attempt" -lt 30 ]; do
+              container=$(docker compose ps -q bot || true)
+              if [ -n "$container" ] && \
+                 [ "$(docker inspect --format "{{.State.Running}}" "$container")" = true ] && \
+                 docker compose logs --no-color bot 2>&1 | grep -Fq "Started SchedulerApplication"; then
+                started=true
+                break
+              fi
+              attempt=$((attempt + 1))
+              sleep 2
+            done
+            if [ "$started" != true ]; then
+              echo "Новая версия не подтвердила запуск Spring за 60 секунд; откатываю образ и SQLite." >&2
+              docker compose logs --tail=100 bot || true
+              exit 1
+            fi
             trap - EXIT
             docker compose ps
           '
