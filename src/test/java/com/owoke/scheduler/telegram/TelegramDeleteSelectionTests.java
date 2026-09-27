@@ -15,6 +15,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
 
 import com.owoke.scheduler.commute.CommuteService;
+import com.owoke.scheduler.group.GroupService;
 import com.owoke.scheduler.reminder.MorningReminderService;
 import com.owoke.scheduler.timetable.Lesson;
 import com.owoke.scheduler.timetable.TimetableService;
@@ -32,7 +33,8 @@ class TelegramDeleteSelectionTests {
     private final BotUiStateRepository states = mock(BotUiStateRepository.class);
     private final TimetableService timetable = mock(TimetableService.class);
     private final TelegramUpdateHandler handler = new TelegramUpdateHandler(api, states,
-            timetable, mock(CommuteService.class), mock(MorningReminderService.class));
+            timetable, mock(CommuteService.class), mock(MorningReminderService.class),
+            mock(GroupService.class));
 
     @BeforeEach
     void deleteListIsCurrentScreen() {

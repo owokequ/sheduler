@@ -24,6 +24,7 @@ public final class TelegramKeyboards {
     public static final String REMINDER_DAYS = "🗓 Время по дням";
     public static final String REMINDER_BUFFER = "⏱ Запас до пары";
     public static final String REMINDER_ESTIMATE = "🚪 Время дороги вручную";
+    public static final String REMINDER_LEAD = "⏳ За сколько до пары";
     public static final String SET_DAY_TIME = "✏️ Задать время";
     public static final String RESET_DAY_TIME = "↩️ По умолчанию";
     public static final String MENU = "🏠 Меню";
@@ -40,6 +41,7 @@ public final class TelegramKeyboards {
     public static final String DELETE = "🗑 Удалить пару";
     public static final String YES_DELETE = "Да, удалить";
     public static final String NO_DELETE = "Нет, оставить";
+    public static final String GROUP = "👥 Группа";
 
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm");
     private static final String[] DAYS = {
@@ -92,6 +94,8 @@ public final class TelegramKeyboards {
             case "reminder_days" -> REMINDER_DAYS;
             case "reminder_buffer" -> REMINDER_BUFFER;
             case "reminder_estimate" -> REMINDER_ESTIMATE;
+            case "reminder_lead" -> REMINDER_LEAD;
+            case "group" -> GROUP;
             case "set_day_time" -> SET_DAY_TIME;
             case "reset_day_time" -> RESET_DAY_TIME;
             case "menu" -> MENU;
@@ -113,10 +117,14 @@ public final class TelegramKeyboards {
     }
 
     public static Map<String, Object> main() {
+        return main(true);
+    }
+
+    public static Map<String, Object> main(boolean canEdit) {
         return keyboard(List.of(
                 List.of(TODAY, SCHEDULE),
-                List.of(ADD, COMMUTE),
-                List.of(SETTINGS)));
+                canEdit ? List.of(ADD, COMMUTE) : List.of(COMMUTE),
+                List.of(GROUP, SETTINGS)));
     }
 
     public static Map<String, Object> days() {
@@ -142,6 +150,13 @@ public final class TelegramKeyboards {
     }
 
     public static Map<String, Object> dayView() {
+        return dayView(true);
+    }
+
+    public static Map<String, Object> dayView(boolean canEdit) {
+        if (!canEdit) {
+            return keyboard(List.of(List.of(BACK, MENU)));
+        }
         return keyboard(List.of(
                 List.of(ADD_HERE, DELETE),
                 List.of(BACK, MENU)));
@@ -155,9 +170,13 @@ public final class TelegramKeyboards {
     }
 
     public static Map<String, Object> settings(boolean common) {
+        return settings(common, true);
+    }
+
+    public static Map<String, Object> settings(boolean common, boolean canEdit) {
         List<List<String>> rows = new ArrayList<>();
-        rows.add(List.of(MODE));
-        if (!common) {
+        if (canEdit) rows.add(List.of(MODE));
+        if (!common && canEdit) {
             rows.add(List.of(SEMESTER));
         }
         rows.add(List.of(REMINDERS));
@@ -186,6 +205,7 @@ public final class TelegramKeyboards {
                 List.of(TOGGLE_REMINDER),
                 List.of(REMINDER_DAYS),
                 List.of(REMINDER_BUFFER, REMINDER_ESTIMATE),
+                List.of(REMINDER_LEAD),
                 List.of(BACK, MENU)));
     }
 
@@ -266,6 +286,8 @@ public final class TelegramKeyboards {
         if (label.equals(REMINDER_DAYS)) return "reminder_days";
         if (label.equals(REMINDER_BUFFER)) return "reminder_buffer";
         if (label.equals(REMINDER_ESTIMATE)) return "reminder_estimate";
+        if (label.equals(REMINDER_LEAD)) return "reminder_lead";
+        if (label.equals(GROUP)) return "group";
         if (label.equals(SET_DAY_TIME)) return "set_day_time";
         if (label.equals(RESET_DAY_TIME)) return "reset_day_time";
         if (label.equals(MENU)) return "menu";

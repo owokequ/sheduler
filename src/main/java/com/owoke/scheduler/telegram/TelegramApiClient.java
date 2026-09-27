@@ -20,6 +20,7 @@ public class TelegramApiClient {
     private final HttpClient httpClient = HttpClient.newHttpClient();
     private final TelegramProperties properties;
     private final JsonMapper jsonMapper;
+    private volatile String botUsername;
 
     public TelegramApiClient(TelegramProperties properties, JsonMapper jsonMapper) {
         this.properties = properties;
@@ -40,6 +41,23 @@ public class TelegramApiClient {
                 request, HttpResponse.BodyHandlers.ofString());
 
         return parseResponse("getUpdates", response).path("result");
+    }
+
+    /** Имя для deep link получаем у Bot API, без отдельной настройки окружения. */
+    public String botUsername() throws Exception {
+        String known = botUsername;
+        if (known != null) {
+            return known;
+        }
+        HttpRequest request = requestBuilder("getMe", "")
+                .timeout(Duration.ofSeconds(10)).GET().build();
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        String username = parseResponse("getMe", response).path("result").path("username").asString();
+        if (username.isBlank()) {
+            throw new IllegalStateException("У бота нет username для ссылки приглашения");
+        }
+        botUsername = username;
+        return username;
     }
 
     public long sendMessage(long chatId, String text) throws Exception {

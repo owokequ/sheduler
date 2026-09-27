@@ -20,6 +20,7 @@ public class TelegramCommandMenu {
             command("menu", "Главное меню"),
             command("today", "Пары сегодня и время выхода"),
             command("schedule", "Расписание по дням"),
+            command("group", "Группа, приглашения и участники"),
             command("add", "Добавить пару"),
             command("trip", "Записать дорогу в вуз"),
             command("settings", "Настройки расписания и напоминаний"),

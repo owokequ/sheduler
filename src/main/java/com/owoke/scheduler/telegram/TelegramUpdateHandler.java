@@ -3,6 +3,11 @@ package com.owoke.scheduler.telegram;
 import java.time.DayOfWeek;
 import java.time.LocalDate;
 import java.time.ZoneId;
+import java.time.DateTimeException;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.temporal.TemporalAdjusters;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 
@@ -11,6 +16,11 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 import com.owoke.scheduler.commute.CommuteService;
+import com.owoke.scheduler.group.GroupInfo;
+import com.owoke.scheduler.group.GroupService;
+import com.owoke.scheduler.group.JoinRequest;
+import com.owoke.scheduler.group.Member;
+import com.owoke.scheduler.group.Role;
 import com.owoke.scheduler.reminder.MorningReminderService;
 import com.owoke.scheduler.timetable.Lesson;
 import com.owoke.scheduler.timetable.TimetableService;
@@ -23,6 +33,7 @@ import tools.jackson.databind.JsonNode;
 public class TelegramUpdateHandler {
     private static final Logger log = LoggerFactory.getLogger(TelegramUpdateHandler.class);
     private static final ZoneId MOSCOW = ZoneId.of("Europe/Moscow");
+    private static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm");
     private static final String LESSON_PROMPT = "Напиши время начала, окончания и название пары.\n"
             + "Пример: 09:00 10:30 Математика | 305\nАудитория необязательна.";
 
@@ -31,14 +42,16 @@ public class TelegramUpdateHandler {
     private final TimetableService timetable;
     private final CommuteService commute;
     private final MorningReminderService reminders;
+    private final GroupService groups;
     public TelegramUpdateHandler(TelegramApiClient api, BotUiStateRepository uiStates,
             TimetableService timetable, CommuteService commute,
-            MorningReminderService reminders) {
+            MorningReminderService reminders, GroupService groups) {
         this.api = api;
         this.uiStates = uiStates;
         this.timetable = timetable;
         this.commute = commute;
         this.reminders = reminders;
+        this.groups = groups;
     }
 
     public void handle(JsonNode update) throws Exception {
@@ -64,10 +77,25 @@ public class TelegramUpdateHandler {
         long inputId = message.path("message_id").asLong();
         String text = message.path("text").asString().trim();
 
-        if ("/start".equals(text)) {
+        if ("/start".equals(text) || text.startsWith("/start ")) {
             boolean created = timetable.registerIfNeeded(userId,
                     message.path("from").path("first_name").asString(), LocalDate.now(MOSCOW));
             timetable.cancelLessonEntry(userId);
+            if (text.startsWith("/start g_")) {
+                String token = text.substring("/start g_".length()).trim();
+                if (!token.matches("[A-Za-z0-9_-]{8,48}")) {
+                    showGroup(userId, chatId, inputId, "Ссылка приглашения неверна.");
+                    return;
+                }
+                try {
+                    JoinRequest request = groups.requestJoin(userId, token);
+                    showGroup(userId, chatId, inputId,
+                            "Заявка в «" + request.groupName() + "» отправлена старосте.");
+                } catch (IllegalArgumentException | IllegalStateException e) {
+                    showGroup(userId, chatId, inputId, e.getMessage());
+                }
+                return;
+            }
             String intro = created
                     ? "Твоё личное расписание создано. Выбери действие кнопками ниже."
                     : "Выбери действие кнопками ниже.";
@@ -89,12 +117,17 @@ public class TelegramUpdateHandler {
             timetable.cancelLessonEntry(userId);
             showMain(userId, chatId, inputId, "Главное меню");
         } else if (TelegramKeyboards.TODAY.equals(text) || "/today".equals(text)) {
-            show(userId, chatId, inputId, reminders.today(userId, LocalDate.now(MOSCOW)),
-                    TelegramKeyboards.main(), BotScreen.MAIN, null, null, "📅");
+            show(userId, chatId, inputId,
+                    reminders.today(userId, LocalDate.now(timetable.scheduleZone(userId))),
+                    TelegramKeyboards.main(timetable.canEdit(userId)),
+                    BotScreen.MAIN, null, null, "📅");
         } else if (TelegramKeyboards.SCHEDULE.equals(text) || "/schedule".equals(text)) {
             showDaySelect(userId, chatId, inputId);
         } else if (TelegramKeyboards.ADD.equals(text) || "/add".equals(text)) {
-            showAddDay(userId, chatId, inputId);
+            if (timetable.canEdit(userId)) showAddDay(userId, chatId, inputId);
+            else showMain(userId, chatId, inputId, "Добавлять пары может староста или редактор.");
+        } else if (TelegramKeyboards.GROUP.equals(text) || "/group".equals(text)) {
+            showGroup(userId, chatId, inputId, null);
         } else if (TelegramKeyboards.COMMUTE.equals(text) || "/trip".equals(text)) {
             showCommute(userId, chatId, inputId, null);
         } else if (TelegramKeyboards.SETTINGS.equals(text) || "/settings".equals(text)) {
@@ -104,8 +137,13 @@ public class TelegramUpdateHandler {
                     "Команды доступны через кнопку Menu под полем ввода.\n"
                             + "Расписание и поездки открываются также кнопками ниже.\n"
                             + "Чтобы задать начало семестра: /setsemester ГГГГ-ММ-ДД",
-                    TelegramKeyboards.main(), BotScreen.MAIN, null, null, "ℹ️");
+                    TelegramKeyboards.main(timetable.canEdit(userId)),
+                    BotScreen.MAIN, null, null, "ℹ️");
         } else if ("/setsemester".equals(text) || text.startsWith("/setsemester ")) {
+            if (!timetable.canEdit(userId)) {
+                showSettings(userId, chatId, inputId, "Начало семестра меняет староста или редактор.");
+                return;
+            }
             String[] parts = text.split("\\s+");
             String answer = parts.length == 2
                     ? timetable.setSemesterStart(userId, parts[1])
@@ -134,6 +172,10 @@ public class TelegramUpdateHandler {
             }
             case DAY_VIEW -> handleDayView(userId, chatId, inputId, text, state);
             case ADD_DAY -> {
+                if (!timetable.canEdit(userId)) {
+                    showMain(userId, chatId, inputId, "Право редактирования расписания изменилось.");
+                    return;
+                }
                 int day = TelegramKeyboards.dayNumber(text);
                 if (day == 0) {
                     showAddDay(userId, chatId, inputId);
@@ -158,6 +200,13 @@ public class TelegramUpdateHandler {
             case REMINDER_DAY_INPUT -> handleReminderDayInput(userId, chatId, inputId, text, state);
             case REMINDER_BUFFER_INPUT -> handleReminderBufferInput(userId, chatId, inputId, text);
             case REMINDER_ESTIMATE_INPUT -> handleReminderEstimateInput(userId, chatId, inputId, text);
+            case REMINDER_LEAD_INPUT -> handleReminderLeadInput(userId, chatId, inputId, text);
+            case GROUP -> showGroup(userId, chatId, inputId, null);
+            case GROUP_NAME_INPUT -> handleGroupName(userId, chatId, inputId, text, state);
+            case GROUP_ZONE_INPUT -> handleGroupZone(userId, chatId, inputId, text, state);
+            case USER_ZONE_INPUT -> handleUserZone(userId, chatId, inputId, text);
+            case GROUP_MEMBERS, GROUP_REQUESTS -> showGroup(userId, chatId, inputId, null);
+            default -> showMain(userId, chatId, inputId, "Главное меню");
         }
     }
 
@@ -167,6 +216,10 @@ public class TelegramUpdateHandler {
         if (TelegramKeyboards.BACK.equals(text)) {
             showDaySelect(userId, chatId, inputId);
         } else if (TelegramKeyboards.ADD_HERE.equals(text)) {
+            if (!timetable.canEdit(userId)) {
+                showDay(userId, chatId, inputId, day, "Право редактирования расписания изменилось.");
+                return;
+            }
             if (timetable.isCommonSchedule(userId)) {
                 beginLesson(userId, chatId, inputId, day, WeekType.EVERY);
             } else {
@@ -174,7 +227,8 @@ public class TelegramUpdateHandler {
                         TelegramKeyboards.weeks(), BotScreen.ADD_WEEK, day, null, null);
             }
         } else if (TelegramKeyboards.DELETE.equals(text)) {
-            showDeleteList(userId, chatId, inputId, day);
+            if (timetable.canEdit(userId)) showDeleteList(userId, chatId, inputId, day);
+            else showDay(userId, chatId, inputId, day, "Удалять пары может староста или редактор.");
         } else {
             showDay(userId, chatId, inputId, day, null);
         }
@@ -203,6 +257,11 @@ public class TelegramUpdateHandler {
 
     private void handleLessonInput(long userId, long chatId, long inputId, String text,
             BotUiState state) throws Exception {
+        if (!timetable.canEdit(userId)) {
+            timetable.cancelLessonEntry(userId);
+            showMain(userId, chatId, inputId, "Право редактирования расписания изменилось.");
+            return;
+        }
         String answer = timetable.completeLessonEntry(userId, text);
         if (timetable.hasPendingLesson(userId)) {
             show(userId, chatId, inputId, answer + "\n\n" + LESSON_PROMPT,
@@ -247,6 +306,10 @@ public class TelegramUpdateHandler {
 
     private void handleDeleteConfirm(long userId, long chatId, long inputId, String text,
             BotUiState state) throws Exception {
+        if (!timetable.canEdit(userId)) {
+            showMain(userId, chatId, inputId, "Право редактирования расписания изменилось.");
+            return;
+        }
         if (TelegramKeyboards.YES_DELETE.equals(text)) {
             boolean deleted = state.pendingDeleteId() != null
                     && timetable.deleteLesson(userId, state.pendingDeleteId());
@@ -262,6 +325,10 @@ public class TelegramUpdateHandler {
         if (TelegramKeyboards.REMINDERS.equals(text)) {
             showReminderSettings(userId, chatId, inputId, null);
         } else if (TelegramKeyboards.MODE.equals(text)) {
+            if (!timetable.canEdit(userId)) {
+                showSettings(userId, chatId, inputId, "Режим меняет староста или редактор.");
+                return;
+            }
             boolean common = timetable.isCommonSchedule(userId);
             show(userId, chatId, inputId,
                     "Режим сейчас: " + (common ? TelegramKeyboards.COMMON : TelegramKeyboards.ODD_EVEN)
@@ -281,6 +348,10 @@ public class TelegramUpdateHandler {
 
     private void handleMode(long userId, long chatId, long inputId, String text)
             throws Exception {
+        if (!timetable.canEdit(userId)) {
+            showSettings(userId, chatId, inputId, "Право редактирования расписания изменилось.");
+            return;
+        }
         if (TelegramKeyboards.BACK.equals(text)) {
             showSettings(userId, chatId, inputId, null);
             return;
@@ -300,6 +371,10 @@ public class TelegramUpdateHandler {
 
     private void handleSemesterInput(long userId, long chatId, long inputId, String text)
             throws Exception {
+        if (!timetable.canEdit(userId)) {
+            showSettings(userId, chatId, inputId, "Право редактирования расписания изменилось.");
+            return;
+        }
         if (TelegramKeyboards.BACK.equals(text)) {
             showSettings(userId, chatId, inputId, null);
             return;
@@ -349,6 +424,12 @@ public class TelegramUpdateHandler {
                     + "Например: 60. После записи поездок бот будет использовать их.",
                     TelegramKeyboards.input(), BotScreen.REMINDER_ESTIMATE_INPUT,
                     null, null, null);
+        } else if (TelegramKeyboards.REMINDER_LEAD.equals(text)) {
+            show(userId, chatId, inputId,
+                    "Напиши, за сколько минут до первой пары напоминать (0–1440). "
+                            + "Точное время дня имеет приоритет.",
+                    TelegramKeyboards.input(), BotScreen.REMINDER_LEAD_INPUT,
+                    null, null, null);
         } else {
             showReminderSettings(userId, chatId, inputId, null);
         }
@@ -374,7 +455,7 @@ public class TelegramUpdateHandler {
         if (TelegramKeyboards.BACK.equals(text)) {
             showReminderDaySelect(userId, chatId, inputId);
         } else if (TelegramKeyboards.SET_DAY_TIME.equals(text)) {
-            show(userId, chatId, inputId, "Напиши время сообщения по Москве в формате ЧЧ:ММ.\n"
+            show(userId, chatId, inputId, "Напиши время сообщения по своему часовому поясу в формате ЧЧ:ММ.\n"
                     + "Например: 06:30", TelegramKeyboards.input(),
                     BotScreen.REMINDER_DAY_INPUT, day, null, null);
         } else if (TelegramKeyboards.RESET_DAY_TIME.equals(text)) {
@@ -431,6 +512,21 @@ public class TelegramUpdateHandler {
         }
     }
 
+    private void handleReminderLeadInput(long userId, long chatId, long inputId, String text)
+            throws Exception {
+        if (TelegramKeyboards.BACK.equals(text)) {
+            showReminderSettings(userId, chatId, inputId, null);
+            return;
+        }
+        String answer = reminders.setLead(userId, text);
+        if (answer.startsWith("Напиши")) {
+            show(userId, chatId, inputId, answer, TelegramKeyboards.input(),
+                    BotScreen.REMINDER_LEAD_INPUT, null, null, null);
+        } else {
+            showReminderSettings(userId, chatId, inputId, answer);
+        }
+    }
+
     private int parseChoice(String text) {
         int dot = text.indexOf('.');
         if (dot <= 0 || dot > 3) {
@@ -444,8 +540,138 @@ public class TelegramUpdateHandler {
     }
 
     private void showMain(long userId, long chatId, long inputId, String text) throws Exception {
-        show(userId, chatId, inputId, text, TelegramKeyboards.main(),
+        show(userId, chatId, inputId, text, TelegramKeyboards.main(timetable.canEdit(userId)),
                 BotScreen.MAIN, null, null, "📅");
+    }
+
+    private void showGroup(long userId, long chatId, long inputId, String prefix)
+            throws Exception {
+        GroupInfo current = groups.groupForUser(userId).orElse(null);
+        List<GroupInfo> archives = current == null ? groups.archivedGroups(userId) : List.of();
+        JoinRequest pending = groups.pendingForUser(userId).orElse(null);
+        List<List<Map<String, String>>> rows = new ArrayList<>();
+        StringBuilder text = new StringBuilder("👥 Группа");
+        if (current == null) {
+            text.append("\nАктивной группы нет. Твоё личное расписание доступно как раньше.");
+            if (pending != null) {
+                text.append("\nОжидает решения заявка в «")
+                        .append(pending.groupName()).append("».");
+            }
+            rows.add(groupRow("Создать группу", "grp:create"));
+            if (!archives.isEmpty()) rows.add(groupRow("Архивы (" + archives.size() + ")",
+                    "grp:archives:0"));
+        } else {
+            text.append("\nНазвание: ").append(current.name())
+                    .append("\nЧасовой пояс расписания: ").append(current.zoneId());
+            Role role = groups.members(userId).stream()
+                    .filter(member -> member.userId() == userId)
+                    .map(Member::role).findFirst().orElse(Role.MEMBER);
+            text.append("\nТвоя роль: ").append(roleName(role));
+            rows.add(groupRow("Участники", "grp:members:" + current.id() + ":0"));
+            if (role == Role.OWNER) {
+                rows.add(groupRow("Ссылка приглашения", "grp:link:" + current.id()));
+                rows.add(groupRow("Заявки", "grp:requests:" + current.id() + ":0"));
+                rows.add(groupRow("Название и часовой пояс",
+                        "grp:owner_settings:" + current.id()));
+                rows.add(groupRow("Архивировать группу", "grp:archive:" + current.id()));
+            } else {
+                rows.add(groupRow("Выйти из группы", "grp:leave:" + current.id()));
+            }
+            boolean notices = groups.members(userId).stream()
+                    .filter(member -> member.userId() == userId)
+                    .findFirst().map(Member::changeNotifications).orElse(true);
+            rows.add(groupRow("Правки расписания: " + (notices ? "вкл" : "выкл"),
+                    "grp:notify:" + current.id()));
+        }
+        text.append("\nТвой часовой пояс: ").append(groups.userZone(userId));
+        rows.add(groupRow("Изменить мой часовой пояс", "grp:user_zone"));
+        rows.add(groupRow("🏠 Меню", "menu"));
+        show(userId, chatId, inputId, prefix == null ? text.toString()
+                        : prefix + "\n\n" + text,
+                groupKeyboard(rows), BotScreen.GROUP, null, null, null);
+    }
+
+    private static Map<String, Object> groupKeyboard(List<List<Map<String, String>>> rows) {
+        return Map.of("inline_keyboard", rows);
+    }
+
+    private static List<Map<String, String>> groupRow(String label, String data) {
+        return List.of(Map.of("text", label, "callback_data", data));
+    }
+
+    private static String roleName(Role role) {
+        return switch (role) {
+            case OWNER -> "староста";
+            case EDITOR -> "редактор";
+            case MEMBER -> "участник";
+        };
+    }
+
+    private void handleGroupName(long userId, long chatId, long inputId, String name,
+            BotUiState state)
+            throws Exception {
+        if (TelegramKeyboards.BACK.equals(name)) {
+            showGroup(userId, chatId, inputId, null);
+            return;
+        }
+        if (state.pendingDeleteId() != null && groups.groupForUser(userId)
+                .map(group -> group.id() != state.pendingDeleteId()).orElse(true)) {
+            showGroup(userId, chatId, inputId, "Группа изменилась. Открой настройки заново.");
+            return;
+        }
+        try {
+            if (state.pendingDeleteId() != null) {
+                requireCurrentGroup(userId, state.pendingDeleteId());
+                groups.rename(userId, name);
+                showGroup(userId, chatId, inputId, "Название изменено.");
+            } else {
+                groups.createGroup(userId, name, MOSCOW);
+                showGroup(userId, chatId, inputId, "Группа создана. Отправь приглашение одногруппникам.");
+            }
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            show(userId, chatId, inputId, e.getMessage() + "\nНапиши другое название.",
+                    TelegramKeyboards.input(), BotScreen.GROUP_NAME_INPUT,
+                    null, state.pendingDeleteId(), null);
+        }
+    }
+
+    private void handleGroupZone(long userId, long chatId, long inputId, String input,
+            BotUiState state)
+            throws Exception {
+        if (TelegramKeyboards.BACK.equals(input)) {
+            showGroup(userId, chatId, inputId, null);
+            return;
+        }
+        if (state.pendingDeleteId() == null || groups.groupForUser(userId)
+                .map(group -> group.id() != state.pendingDeleteId()).orElse(true)) {
+            showGroup(userId, chatId, inputId, "Группа изменилась. Открой настройки заново.");
+            return;
+        }
+        try {
+            requireCurrentGroup(userId, state.pendingDeleteId());
+            groups.setGroupZone(userId, ZoneId.of(input));
+            showGroup(userId, chatId, inputId, "Часовой пояс группы изменён.");
+        } catch (DateTimeException | IllegalStateException e) {
+            show(userId, chatId, inputId, "Укажи IANA-пояс, например Europe/Moscow.",
+                    TelegramKeyboards.input(), BotScreen.GROUP_ZONE_INPUT,
+                    null, state.pendingDeleteId(), null);
+        }
+    }
+
+    private void handleUserZone(long userId, long chatId, long inputId, String input)
+            throws Exception {
+        if (TelegramKeyboards.BACK.equals(input)) {
+            showGroup(userId, chatId, inputId, null);
+            return;
+        }
+        try {
+            groups.setUserZone(userId, ZoneId.of(input));
+            showGroup(userId, chatId, inputId, "Твой часовой пояс изменён.");
+        } catch (DateTimeException | IllegalStateException e) {
+            show(userId, chatId, inputId, "Укажи IANA-пояс, например Europe/Moscow.",
+                    TelegramKeyboards.input(), BotScreen.USER_ZONE_INPUT,
+                    null, null, null);
+        }
     }
 
     private void showDaySelect(long userId, long chatId, long inputId) throws Exception {
@@ -460,9 +686,47 @@ public class TelegramUpdateHandler {
 
     private void showDay(long userId, long chatId, long inputId, int day, String prefix)
             throws Exception {
-        String text = timetable.describeTemplateDay(userId, DayOfWeek.of(day));
+        String text = timetable.describeTemplateDay(userId, DayOfWeek.of(day))
+                + localDayTimes(userId, DayOfWeek.of(day));
         show(userId, chatId, inputId, prefix == null ? text : prefix + "\n\n" + text,
-                TelegramKeyboards.dayView(), BotScreen.DAY_VIEW, day, null, null);
+                TelegramKeyboards.dayView(timetable.canEdit(userId)), BotScreen.DAY_VIEW,
+                day, null, null);
+    }
+
+    private String localDayTimes(long userId, DayOfWeek day) {
+        ZoneId groupZone = timetable.scheduleZone(userId);
+        ZoneId userZone = timetable.userZone(userId);
+        if (groupZone.equals(userZone)) return "";
+        List<Lesson> lessons = timetable.lessonsForDay(userId, day);
+        if (lessons.isEmpty()) return "";
+        LocalDate next = LocalDate.now(groupZone)
+                .with(TemporalAdjusters.nextOrSame(day));
+        StringBuilder result = new StringBuilder("\n\n🕒 По твоему времени на ближайший ")
+                .append(dayName(day)).append(":");
+        for (Lesson lesson : lessons) {
+            ZonedDateTime start = next.atTime(lesson.startTime()).atZone(groupZone)
+                    .withZoneSameInstant(userZone);
+            ZonedDateTime end = next.atTime(lesson.endTime()).atZone(groupZone)
+                    .withZoneSameInstant(userZone);
+            result.append("\n").append(lesson.subject()).append(": ")
+                    .append(start.format(CLOCK)).append("–").append(end.format(CLOCK));
+            if (!start.toLocalDate().equals(next)) {
+                result.append(" (").append(start.toLocalDate()).append(")");
+            }
+        }
+        return result.toString();
+    }
+
+    private String dayName(DayOfWeek day) {
+        return switch (day) {
+            case MONDAY -> "понедельник";
+            case TUESDAY -> "вторник";
+            case WEDNESDAY -> "среду";
+            case THURSDAY -> "четверг";
+            case FRIDAY -> "пятницу";
+            case SATURDAY -> "субботу";
+            case SUNDAY -> "воскресенье";
+        };
     }
 
     private void beginLesson(long userId, long chatId, long inputId, int day, WeekType week)
@@ -489,7 +753,8 @@ public class TelegramUpdateHandler {
         String text = "⚙️ Настройки\nРежим недель: "
                 + (common ? TelegramKeyboards.COMMON : TelegramKeyboards.ODD_EVEN);
         show(userId, chatId, inputId, prefix == null ? text : prefix + "\n\n" + text,
-                TelegramKeyboards.settings(common), BotScreen.SETTINGS, null, null,
+                TelegramKeyboards.settings(common, timetable.canEdit(userId)),
+                BotScreen.SETTINGS, null, null,
                 "⚙️");
     }
 
@@ -578,9 +843,13 @@ public class TelegramUpdateHandler {
         long chatId = chat.path("id").asLong();
         long messageId = callback.path("message").path("message_id").asLong();
         String data = callback.path("data").asString();
+        if (data.startsWith("grp:a:") || data.startsWith("grp:r:")) {
+            handleRequestDecision(userId, chatId, messageId, data);
+            return;
+        }
         if (data.startsWith("morning_start:")) {
             if (!data.substring("morning_start:".length())
-                    .equals(LocalDate.now(MOSCOW).toString())) {
+                    .equals(LocalDate.now(timetable.userZone(userId)).toString())) {
                 return;
             }
             String answer = commute.start(userId);
@@ -599,6 +868,10 @@ public class TelegramUpdateHandler {
         }
         // Игнорируем кнопки со старых экранов: их контекст уже мог измениться.
         if (state.screenMessageId() == null || state.screenMessageId() != messageId) {
+            return;
+        }
+        if (data.startsWith("grp:")) {
+            handleGroupCallback(userId, chatId, data);
             return;
         }
         if (state.screen() == BotScreen.DELETE_LIST
@@ -629,5 +902,271 @@ public class TelegramUpdateHandler {
         if (text != null) {
             handleAction(userId, chatId, 0, text, state);
         }
+    }
+
+    private void handleRequestDecision(long userId, long chatId, long messageId, String data)
+            throws Exception {
+        try {
+            long requestId = Long.parseLong(data.substring(6));
+            if (data.startsWith("grp:a:")) groups.approve(userId, requestId);
+            else groups.reject(userId, requestId);
+            try {
+                api.clearInlineKeyboard(chatId, messageId);
+            } catch (Exception e) {
+                log.debug("Не удалось убрать кнопки заявки", e);
+            }
+            showGroup(userId, chatId, 0, data.startsWith("grp:a:")
+                    ? "Заявка принята." : "Заявка отклонена.");
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            showGroup(userId, chatId, 0,
+                    "Заявка уже обработана или у тебя больше нет права принять решение.");
+        }
+    }
+
+    private void handleGroupCallback(long userId, long chatId, String data) throws Exception {
+        try {
+            if (data.equals("grp:create")) {
+                show(userId, chatId, 0, "Напиши название новой группы.",
+                        TelegramKeyboards.input(), BotScreen.GROUP_NAME_INPUT,
+                        null, null, null);
+            } else if (data.startsWith("grp:rename:")) {
+                long groupId = parseGroupId(data, "grp:rename:");
+                requireOwnedGroup(userId, groupId);
+                show(userId, chatId, 0, "Напиши новое название группы.",
+                        TelegramKeyboards.input(), BotScreen.GROUP_NAME_INPUT,
+                        null, groupId, null);
+            } else if (data.equals("grp:user_zone")) {
+                show(userId, chatId, 0,
+                        "Напиши часовой пояс из базы IANA, например Europe/Moscow или Asia/Yekaterinburg.",
+                        TelegramKeyboards.input(), BotScreen.USER_ZONE_INPUT,
+                        null, null, null);
+            } else if (data.startsWith("grp:group_zone:")) {
+                long groupId = parseGroupId(data, "grp:group_zone:");
+                requireOwnedGroup(userId, groupId);
+                show(userId, chatId, 0,
+                        "Напиши часовой пояс группы из базы IANA, например Europe/Moscow.",
+                        TelegramKeyboards.input(), BotScreen.GROUP_ZONE_INPUT,
+                        null, groupId, null);
+            } else if (data.startsWith("grp:owner_settings:")) {
+                long groupId = parseGroupId(data, "grp:owner_settings:");
+                requireOwnedGroup(userId, groupId);
+                show(userId, chatId, 0, "Настройки группы", groupKeyboard(List.of(
+                        groupRow("Переименовать", "grp:rename:" + groupId),
+                        groupRow("Пояс расписания", "grp:group_zone:" + groupId),
+                        groupRow("Новая ссылка", "grp:rotate:" + groupId),
+                        groupRow("⬅️ Назад", "grp:back"))),
+                        BotScreen.GROUP, null, null, null);
+            } else if (data.startsWith("grp:link:")) {
+                GroupInfo group = requireOwnedGroup(userId, parseGroupId(data, "grp:link:"));
+                showGroup(userId, chatId, 0, "Приглашение: https://t.me/"
+                        + api.botUsername() + "?start=g_" + group.inviteToken());
+            } else if (data.startsWith("grp:rotate:")) {
+                long groupId = parseGroupId(data, "grp:rotate:");
+                requireOwnedGroup(userId, groupId);
+                String username = api.botUsername();
+                requireOwnedGroup(userId, groupId);
+                GroupInfo group = groups.rotateInvite(userId);
+                showGroup(userId, chatId, 0, "Новая ссылка: https://t.me/"
+                        + username + "?start=g_" + group.inviteToken());
+            } else if (data.startsWith("grp:notify:")) {
+                requireCurrentGroup(userId, parseGroupId(data, "grp:notify:"));
+                boolean enabled = groups.members(userId).stream()
+                        .filter(member -> member.userId() == userId)
+                        .findFirst().map(Member::changeNotifications).orElse(true);
+                groups.setChangeNotifications(userId, !enabled);
+                showGroup(userId, chatId, 0, "Уведомления о правках "
+                        + (!enabled ? "включены." : "выключены."));
+            } else if (data.startsWith("grp:leave:")) {
+                long groupId = parseGroupId(data, "grp:leave:");
+                requireCurrentGroup(userId, groupId);
+                confirmGroupAction(userId, chatId,
+                        "Выйти из группы? Для повторного вступления понадобится новая заявка.",
+                        "grp:do_leave:" + groupId);
+            } else if (data.startsWith("grp:do_leave:")) {
+                requireCurrentGroup(userId, parseGroupId(data, "grp:do_leave:"));
+                groups.leave(userId);
+                showGroup(userId, chatId, 0, "Ты вышел из группы. Личное расписание снова активно.");
+            } else if (data.startsWith("grp:archive:")) {
+                long groupId = parseGroupId(data, "grp:archive:");
+                requireOwnedGroup(userId, groupId);
+                confirmGroupAction(userId, chatId,
+                        "Архивировать группу? Участники вернутся к личным расписаниям, ссылка перестанет работать.",
+                        "grp:do_archive:" + groupId);
+            } else if (data.startsWith("grp:do_archive:")) {
+                requireOwnedGroup(userId, parseGroupId(data, "grp:do_archive:"));
+                groups.archive(userId);
+                showGroup(userId, chatId, 0, "Группа в архиве. Участники вернулись к личным расписаниям.");
+            } else if (data.startsWith("grp:restore:")) {
+                groups.restore(userId, Long.parseLong(data.substring("grp:restore:".length())));
+                showGroup(userId, chatId, 0, "Группа восстановлена. Старая ссылка больше не действует.");
+            } else if (data.startsWith("grp:archives:")) {
+                showArchives(userId, chatId, parsePositiveOffset(data, "grp:archives:"));
+            } else if (data.startsWith("grp:members:")) {
+                long[] selection = parseGroupSelection(data, "grp:members:");
+                requireCurrentGroup(userId, selection[0]);
+                showMembers(userId, chatId, pageOffset(selection[1]));
+            } else if (data.startsWith("grp:requests:")) {
+                long[] selection = parseGroupSelection(data, "grp:requests:");
+                requireOwnedGroup(userId, selection[0]);
+                showRequests(userId, chatId, pageOffset(selection[1]));
+            } else if (data.startsWith("grp:kick:") || data.startsWith("grp:transfer:")) {
+                String prefix = data.startsWith("grp:kick:") ? "grp:kick:" : "grp:transfer:";
+                long[] selection = parseGroupSelection(data, prefix);
+                requireOwnedGroup(userId, selection[0]);
+                long memberId = selection[1];
+                if (memberId <= 0) throw new IllegalArgumentException("Неверный ID участника.");
+                String action = data.startsWith("grp:kick:") ? "Исключить" : "Передать группу";
+                String target = data.startsWith("grp:kick:")
+                        ? "grp:do_kick:" : "grp:do_transfer:";
+                confirmGroupAction(userId, chatId,
+                        action + " пользователю " + memberId + "?",
+                        target + selection[0] + ":" + memberId);
+            } else if (data.startsWith("grp:edit:") || data.startsWith("grp:view:")
+                    || data.startsWith("grp:do_kick:") || data.startsWith("grp:do_transfer:")) {
+                String prefix = data.substring(0, data.indexOf(':', 4) + 1);
+                long[] selection = parseGroupSelection(data, prefix);
+                requireOwnedGroup(userId, selection[0]);
+                long memberId = selection[1];
+                if (memberId <= 0) throw new IllegalArgumentException("Неверный ID участника.");
+                if (data.startsWith("grp:edit:")) groups.setRole(userId, memberId, Role.EDITOR);
+                else if (data.startsWith("grp:view:")) groups.setRole(userId, memberId, Role.MEMBER);
+                else if (data.startsWith("grp:do_kick:")) groups.kick(userId, memberId);
+                else groups.transfer(userId, memberId);
+                showMembers(userId, chatId, 0);
+            } else {
+                showGroup(userId, chatId, 0, null);
+            }
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            showGroup(userId, chatId, 0,
+                    "Действие устарело или недоступно. Обнови экран и попробуй снова.");
+        }
+    }
+
+    private void confirmGroupAction(long userId, long chatId, String prompt, String callback)
+            throws Exception {
+        show(userId, chatId, 0, prompt, groupKeyboard(List.of(
+                groupRow("Да, выполнить", callback),
+                groupRow("Нет, назад", "grp:back"))),
+                BotScreen.GROUP, null, null, null);
+    }
+
+    private int parsePositiveOffset(String data, String prefix) {
+        int offset = Integer.parseInt(data.substring(prefix.length()));
+        return Math.max(0, offset);
+    }
+
+    private long parseGroupId(String data, String prefix) {
+        long groupId = Long.parseLong(data.substring(prefix.length()));
+        if (groupId <= 0) throw new IllegalArgumentException("Неверный ID группы.");
+        return groupId;
+    }
+
+    private long[] parseGroupSelection(String data, String prefix) {
+        String[] parts = data.substring(prefix.length()).split(":", -1);
+        if (parts.length != 2) throw new IllegalArgumentException("Неверная кнопка группы.");
+        long groupId = Long.parseLong(parts[0]);
+        long selection = Long.parseLong(parts[1]);
+        if (groupId <= 0 || selection < 0) {
+            throw new IllegalArgumentException("Неверная кнопка группы.");
+        }
+        return new long[] {groupId, selection};
+    }
+
+    private int pageOffset(long selection) {
+        if (selection > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Неверная страница списка.");
+        }
+        return (int) selection;
+    }
+
+    private GroupInfo requireCurrentGroup(long userId, Long groupId) {
+        if (groupId == null) throw new IllegalStateException("Группа изменилась.");
+        GroupInfo group = groups.groupForUser(userId).orElseThrow();
+        if (group.id() != groupId) throw new IllegalStateException("Группа изменилась.");
+        return group;
+    }
+
+    private GroupInfo requireOwnedGroup(long userId, long groupId) {
+        GroupInfo group = requireCurrentGroup(userId, groupId);
+        if (group.ownerUserId() != userId) {
+            throw new IllegalStateException("Доступно только старосте.");
+        }
+        return group;
+    }
+
+    private void showArchives(long userId, long chatId, int offset) throws Exception {
+        List<GroupInfo> archives = groups.archivedGroups(userId);
+        int from = Math.min(offset, archives.size());
+        int to = Math.min(from + 10, archives.size());
+        List<List<Map<String, String>>> rows = new ArrayList<>();
+        StringBuilder text = new StringBuilder("Архивные группы:");
+        for (GroupInfo group : archives.subList(from, to)) {
+            text.append("\n").append(group.name());
+            String label = group.name().length() > 38
+                    ? group.name().substring(0, 37) + "…" : group.name();
+            rows.add(groupRow("Восстановить «" + label + "»",
+                    "grp:restore:" + group.id()));
+        }
+        if (to < archives.size()) rows.add(groupRow("Далее →", "grp:archives:" + to));
+        if (from > 0) rows.add(groupRow("← Назад", "grp:archives:" + Math.max(0, from - 10)));
+        rows.add(groupRow("👥 Группа", "grp:back"));
+        show(userId, chatId, 0, text.toString(), groupKeyboard(rows),
+                BotScreen.GROUP, null, null, null);
+    }
+
+    private void showRequests(long userId, long chatId, int offset) throws Exception {
+        GroupInfo group = groups.groupForUser(userId).orElseThrow();
+        if (group.ownerUserId() != userId) throw new IllegalStateException();
+        List<JoinRequest> requests = groups.pendingRequests(userId);
+        int from = Math.min(offset, requests.size());
+        int to = Math.min(from + 10, requests.size());
+        StringBuilder text = new StringBuilder("Ожидают решения: ").append(requests.size());
+        List<List<Map<String, String>>> rows = new ArrayList<>();
+        for (JoinRequest request : requests.subList(from, to)) {
+            text.append("\nПользователь ").append(request.userId());
+            rows.add(List.of(Map.of("text", "✅ " + request.userId(),
+                            "callback_data", "grp:a:" + request.id()),
+                    Map.of("text", "❌ " + request.userId(),
+                            "callback_data", "grp:r:" + request.id())));
+        }
+        if (to < requests.size()) rows.add(groupRow("Далее →",
+                "grp:requests:" + group.id() + ":" + to));
+        if (from > 0) rows.add(groupRow("← Назад",
+                "grp:requests:" + group.id() + ":" + Math.max(0, from - 10)));
+        rows.add(groupRow("👥 Группа", "grp:back"));
+        show(userId, chatId, 0, text.toString(), groupKeyboard(rows),
+                BotScreen.GROUP_REQUESTS, null, null, null);
+    }
+
+    private void showMembers(long userId, long chatId, int offset) throws Exception {
+        List<Member> members = groups.members(userId);
+        GroupInfo group = groups.groupForUser(userId).orElseThrow();
+        int from = Math.min(offset, members.size());
+        int to = Math.min(from + 8, members.size());
+        StringBuilder text = new StringBuilder("Участники: ").append(members.size());
+        List<List<Map<String, String>>> rows = new ArrayList<>();
+        for (Member member : members.subList(from, to)) {
+            text.append("\n").append(member.displayName())
+                    .append(" — ").append(roleName(member.role()));
+            if (group.ownerUserId() == userId && member.userId() != userId) {
+                rows.add(List.of(Map.of("text", member.role() == Role.EDITOR
+                                ? "Читатель " + member.userId() : "Редактор " + member.userId(),
+                                "callback_data", (member.role() == Role.EDITOR
+                                        ? "grp:view:" : "grp:edit:")
+                                        + group.id() + ":" + member.userId()),
+                        Map.of("text", "Исключить " + member.userId(),
+                                "callback_data", "grp:kick:" + group.id()
+                                        + ":" + member.userId())));
+                rows.add(groupRow("Передать старосту → " + member.userId(),
+                        "grp:transfer:" + group.id() + ":" + member.userId()));
+            }
+        }
+        if (to < members.size()) rows.add(groupRow("Далее →",
+                "grp:members:" + group.id() + ":" + to));
+        if (from > 0) rows.add(groupRow("← Назад",
+                "grp:members:" + group.id() + ":" + Math.max(0, from - 8)));
+        rows.add(groupRow("👥 Группа", "grp:back"));
+        show(userId, chatId, 0, text.toString(), groupKeyboard(rows),
+                BotScreen.GROUP_MEMBERS, null, null, null);
     }
 }

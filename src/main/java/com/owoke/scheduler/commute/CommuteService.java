@@ -2,7 +2,6 @@ package com.owoke.scheduler.commute;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.List;
 import java.util.Optional;
@@ -10,14 +9,17 @@ import java.util.Optional;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.owoke.scheduler.group.GroupService;
+
 @Service
 public class CommuteService {
-    private static final ZoneId MOSCOW = ZoneId.of("Europe/Moscow");
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("HH:mm");
     private final CommuteRepository repository;
+    private final GroupService groups;
 
-    public CommuteService(CommuteRepository repository) {
+    public CommuteService(CommuteRepository repository, GroupService groups) {
         this.repository = repository;
+        this.groups = groups;
     }
 
     public String status(long userId) {
@@ -25,12 +27,12 @@ public class CommuteService {
         if (active.isPresent()) {
             CommuteTrip trip = active.get();
             StringBuilder text = new StringBuilder("🚶 Поездка началась в ")
-                    .append(format(trip.departedAt())).append('.');
+                    .append(format(userId, trip.departedAt())).append('.');
             if (trip.trolleyAt() != null) {
-                text.append("\n🚎 Троллейбус: ").append(format(trip.trolleyAt()));
+                text.append("\n🚎 Троллейбус: ").append(format(userId, trip.trolleyAt()));
             }
             if (trip.metroAt() != null) {
-                text.append("\n🚇 Метро: ").append(format(trip.metroAt()));
+                text.append("\n🚇 Метро: ").append(format(userId, trip.metroAt()));
             }
             return text.toString();
         }
@@ -51,13 +53,13 @@ public class CommuteService {
         Optional<CommuteTrip> active = repository.active(userId);
         if (active.isPresent()) {
             if (Duration.between(active.get().departedAt(), now).toHours() < 6) {
-                return "Поездка уже идёт с " + format(active.get().departedAt()) + ".";
+                return "Поездка уже идёт с " + format(userId, active.get().departedAt()) + ".";
             }
             // Если забыли завершить поездку, старую незавершённую запись можно заменить.
             repository.abandon(active.get().id(), userId);
         }
         repository.start(userId, now);
-        return "🚶 Записал выход в " + format(now) + ". Отмечай этапы дороги кнопками.";
+        return "🚶 Записал выход в " + format(userId, now) + ". Отмечай этапы дороги кнопками.";
     }
 
     @Transactional
@@ -79,7 +81,7 @@ public class CommuteService {
         if (!repository.mark(userId, trip.get().id(), column, now)) {
             return "Этот этап поездки уже отмечен.";
         }
-        return label + " в " + format(now) + ".";
+        return label + " в " + format(userId, now) + ".";
     }
 
     @Transactional
@@ -92,7 +94,7 @@ public class CommuteService {
         long seconds = Duration.between(trip.get().departedAt(), now).getSeconds();
         repository.finish(userId, trip.get().id(), now, seconds);
         long minutes = (seconds + 59) / 60;
-        return "🏫 Ты в вузе в " + format(now) + ". Дорога заняла " + minutes + " мин."
+        return "🏫 Ты в вузе в " + format(userId, now) + ". Дорога заняла " + minutes + " мин."
                 + (seconds < 300 || seconds > 14400
                         ? " Эта поездка вне диапазона 5–240 минут и не войдёт в расчёт."
                         : " Учту её в следующих подсказках.");
@@ -130,7 +132,7 @@ public class CommuteService {
         return new TravelEstimate(minutes, sorted.size(), true);
     }
 
-    private String format(Instant instant) {
-        return TIME.format(instant.atZone(MOSCOW));
+    private String format(long userId, Instant instant) {
+        return TIME.format(instant.atZone(groups.userZone(userId)));
     }
 }

@@ -2,7 +2,8 @@ package com.owoke.scheduler.reminder;
 
 import java.time.Clock;
 import java.time.LocalDate;
-import java.time.LocalDateTime;
+import java.time.Instant;
+import java.time.ZoneId;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -41,27 +42,59 @@ public class MorningReminderRunner {
 
     @Scheduled(initialDelay = 10_000, fixedDelay = 60_000)
     public void sendDueReminders() {
-        // Журнал по дате расписания не даёт отправить напоминание дважды после рестарта.
-        LocalDateTime now = LocalDateTime.now(clock);
-        LocalDate today = now.toLocalDate();
+        Instant now = clock.instant();
         for (ReminderSettings choice : settings.enabled()) {
             try {
-                // Отправка для завтрашней пары может быть сегодня, для вчерашней — после полуночи.
-                for (LocalDate scheduleDate = today.minusDays(1);
-                        !scheduleDate.isAfter(today.plusDays(1));
+                long userId = choice.userId();
+                long scheduleId = reminders.activeScheduleId(userId);
+                ZoneId scheduleZone = reminders.scheduleZone(userId);
+                LocalDate today = LocalDate.ofInstant(now, scheduleZone);
+                LocalDate userToday = LocalDate.ofInstant(now, reminders.userZone(userId));
+                // Даже при максимальной разнице поясов и интервале 24 часа нужная дата
+                // расписания находится в трёх днях от текущей даты группы.
+                for (LocalDate scheduleDate = today.minusDays(3);
+                        !scheduleDate.isAfter(today.plusDays(3));
                         scheduleDate = scheduleDate.plusDays(1)) {
-                    if (settings.wasSent(choice.userId(), scheduleDate)) {
+                    if (settings.wasSent(userId, scheduleId, scheduleDate,
+                            ReminderKind.CLASS)) {
                         continue;
                     }
-                    LocalDateTime due = reminders.sendDateTime(choice.userId(), scheduleDate)
+                    Instant due = reminders.sendClassInstant(userId, scheduleDate)
                             .orElse(null);
                     // Если сервер долго был выключен, старое сообщение уже бесполезно.
-                    if (due == null || now.isBefore(due) || now.isAfter(due.plusHours(2))) {
+                    if (due == null || now.isBefore(due)
+                            || now.isAfter(due.plusSeconds(7200))) {
                         continue;
                     }
-                    telegram.sendMessage(choice.userId(), reminders.today(choice.userId(), scheduleDate),
-                            TelegramKeyboards.morningTrip(today));
-                    settings.markSent(choice.userId(), scheduleDate);
+                    // Одобрение заявки могло сменить активное расписание за время обхода.
+                    if (reminders.activeScheduleId(userId) != scheduleId) {
+                        break;
+                    }
+                    telegram.sendMessage(userId, reminders.today(userId, scheduleDate),
+                            TelegramKeyboards.morningTrip(userToday));
+                    settings.markSent(userId, scheduleId, scheduleDate,
+                            ReminderKind.CLASS);
+                }
+                for (LocalDate localDate = userToday.minusDays(1);
+                        !localDate.isAfter(userToday.plusDays(1));
+                        localDate = localDate.plusDays(1)) {
+                    if (settings.wasSent(userId, scheduleId, localDate,
+                            ReminderKind.FREE)) {
+                        continue;
+                    }
+                    Instant due = reminders.sendFreeDayInstant(userId, localDate)
+                            .orElse(null);
+                    if (due == null || now.isBefore(due)
+                            || now.isAfter(due.plusSeconds(7200))) {
+                        continue;
+                    }
+                    if (reminders.activeScheduleId(userId) != scheduleId) {
+                        break;
+                    }
+                    telegram.sendMessage(userId, reminders.freeDay(userId, localDate),
+                            TelegramKeyboards.morningTrip(userToday));
+                    settings.markSent(userId, scheduleId, localDate,
+                            ReminderKind.FREE);
                 }
             } catch (Exception e) {
                 log.error("Не удалось отправить утреннее сообщение пользователю {}",

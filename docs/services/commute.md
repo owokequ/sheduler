@@ -2,9 +2,9 @@
 
 Назначение — измерять поездки и давать устойчивую оценку длительности без внешнего маршрутизатора. Точка входа — [CommuteService](../../src/main/java/com/owoke/scheduler/commute/CommuteService.java). API: `status`, `isActive`, `start`, `markTrolley`, `markMetro`, `arrive`, `cancel`, `estimate(userId, manualMinutes)`.
 
-Основные файлы: [CommuteRepository](../../src/main/java/com/owoke/scheduler/commute/CommuteRepository.java), records `CommuteTrip` и `TravelEstimate`. Зависимости — Spring transactions/JDBC, SQLite и Java time. Потребители — Telegram UI и reminder service.
+Основные файлы: [CommuteRepository](../../src/main/java/com/owoke/scheduler/commute/CommuteRepository.java), records `CommuteTrip` и `TravelEstimate`. Зависимости — Spring transactions/JDBC, SQLite, Java time и личный часовой пояс из [GroupService](../../src/main/java/com/owoke/scheduler/group/GroupService.java). Потребители — Telegram UI и reminder service.
 
-Данные: `commute_trip`, всегда с user_id. Начало/этапы/прибытие — ISO Instant, завершение также хранит duration_seconds. Показывается московское время. Настроек окружения нет; ручная оценка приходит из reminder, а не хранится здесь.
+Данные: `commute_trip`, всегда с user_id. Начало/этапы/прибытие — ISO Instant, завершение также хранит duration_seconds. Показывается время личного часового пояса пользователя (по умолчанию Москва). Настроек окружения нет; ручная оценка приходит из reminder, а не хранится здесь.
 
 Поток: `start` возвращает существующую поездку моложе 6 часов или заменяет более старую незавершённую. Этапы можно пропускать; повторная отметка не перезаписывается. `arrive` сохраняет длительность; `cancel` удаляет только активную запись. Расчёт читает последние 20 завершённых поездок с длительностью 300–14400 секунд, сортирует, берёт nearest-rank 80-й процентиль, округляет вверх и добавляет 5 минут при числе замеров менее пяти. Реальные данные приоритетнее manualMinutes.
 

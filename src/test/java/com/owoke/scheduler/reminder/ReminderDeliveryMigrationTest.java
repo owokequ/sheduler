@@ -54,6 +54,33 @@ class ReminderDeliveryMigrationTest {
         assertFalse(repository.wasSent(USER_ID, LocalDate.of(2026, 9, 27)));
     }
 
+    @Test
+    void deliveryKeySeparatesScheduleAndLocalFreeDay() {
+        String url = "jdbc:sqlite:" + directory.resolve("switch.db");
+        migrate(url, null);
+        JdbcTemplate jdbc = new JdbcTemplate(new DriverManagerDataSource(url));
+        ReminderSettingsRepository repository = new ReminderSettingsRepository(jdbc);
+        repository.get(USER_ID);
+        long first = jdbc.queryForObject("""
+                SELECT active_schedule_id FROM timetable_access WHERE user_id = ?
+                """, Long.class, USER_ID);
+        jdbc.update("""
+                INSERT INTO schedule (semester_monday, week_mode)
+                VALUES ('2026-09-28', 'COMMON')
+                """);
+        long second = jdbc.queryForObject("SELECT MAX(id) FROM schedule", Long.class);
+        LocalDate monday = LocalDate.of(2026, 9, 28);
+
+        repository.markSent(USER_ID, first, monday, ReminderKind.CLASS);
+        assertTrue(repository.wasSent(USER_ID, first, monday, ReminderKind.CLASS));
+        assertFalse(repository.wasSent(USER_ID, first, monday, ReminderKind.FREE));
+        assertFalse(repository.wasSent(USER_ID, second, monday, ReminderKind.CLASS));
+        repository.markSent(USER_ID, first, monday, ReminderKind.FREE);
+        repository.markSent(USER_ID, second, monday, ReminderKind.CLASS);
+        assertTrue(repository.wasSent(USER_ID, first, monday, ReminderKind.FREE));
+        assertTrue(repository.wasSent(USER_ID, second, monday, ReminderKind.CLASS));
+    }
+
     private void migrate(String url, String target) {
         var config = Flyway.configure().dataSource(url, "", "")
                 .locations("classpath:db/migration");

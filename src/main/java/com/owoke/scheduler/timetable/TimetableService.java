@@ -2,7 +2,10 @@ package com.owoke.scheduler.timetable;
 
 import java.time.DayOfWeek;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.temporal.TemporalAdjusters;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -13,6 +16,8 @@ import java.util.Optional;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import com.owoke.scheduler.group.GroupService;
+
 @Service
 public class TimetableService {
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("dd.MM.yyyy");
@@ -21,12 +26,30 @@ public class TimetableService {
     private final TimetableRepository repository;
     private final LessonDraftRepository drafts;
     private final WeekResolver weekResolver;
+    private final GroupService groups;
 
     public TimetableService(TimetableRepository repository, LessonDraftRepository drafts,
-            WeekResolver weekResolver) {
+            WeekResolver weekResolver, GroupService groups) {
         this.repository = repository;
         this.drafts = drafts;
         this.weekResolver = weekResolver;
+        this.groups = groups;
+    }
+
+    public long activeScheduleId(long userId) {
+        return repository.findOwnerId(userId).orElseThrow(() -> new IllegalArgumentException("Пользователь не зарегистрирован."));
+    }
+
+    public ZoneId scheduleZone(long userId) {
+        return repository.findScheduleZone(activeScheduleId(userId));
+    }
+
+    public ZoneId userZone(long userId) {
+        return repository.findUserZone(userId);
+    }
+
+    public boolean canEdit(long userId) {
+        return repository.canEdit(userId);
     }
 
     public boolean hasAccess(long userId) {
@@ -43,8 +66,8 @@ public class TimetableService {
     @Transactional
     public String setWeekMode(long userId, WeekMode mode) {
         var ownerId = repository.findOwnerId(userId);
-        if (ownerId.isEmpty() || ownerId.get() != userId) {
-            return "Режим расписания может менять только его владелец.";
+        if (ownerId.isEmpty() || !canEdit(userId)) {
+            return "Режим расписания может менять только староста или редактор.";
         }
         if (mode == WeekMode.COMMON && repository.hasVariableLessons(ownerId.get())) {
             return "Пока нельзя включить общее расписание: в нём есть пары с чётностью "
@@ -52,6 +75,7 @@ public class TimetableService {
         }
         drafts.delete(userId);
         repository.saveWeekMode(ownerId.get(), mode);
+        groups.recordChange(userId, "Режим недель в общем расписании изменён.");
         return mode == WeekMode.COMMON
                 ? "Готово. Одно расписание действует на все недели без деления на чётные и нечётные."
                 : "Готово. Пары можно разделять на чётные и нечётные недели.";
@@ -74,10 +98,11 @@ public class TimetableService {
         return true;
     }
 
+    @Transactional
     public String setSemesterStart(long userId, String dateText) {
         var ownerId = repository.findOwnerId(userId);
-        if (ownerId.isEmpty() || ownerId.get() != userId) {
-            return "Изменить начало семестра может только владелец расписания.";
+        if (ownerId.isEmpty() || !canEdit(userId)) {
+            return "Изменить начало семестра может только староста или редактор.";
         }
         LocalDate monday;
         try {
@@ -89,6 +114,7 @@ public class TimetableService {
             return "Укажи дату понедельника первой недели.";
         }
         repository.saveSemesterStart(ownerId.get(), monday);
+        groups.recordChange(userId, "Начало семестра в общем расписании изменено на " + monday.format(DATE) + ".");
         return "Первая неделя семестра начинается " + monday.format(DATE) + ".";
     }
 
@@ -100,7 +126,7 @@ public class TimetableService {
         if (repository.findWeekMode(ownerId.get()) == WeekMode.COMMON) {
             return formatDay(dayName(date.getDayOfWeek()) + " — моё расписание на "
                     + date.format(DATE),
-                    lessonsForDate(userId, date));
+                    lessonsForDate(userId, date), userId, date);
         }
         LocalDate semesterMonday = repository.findSemesterStart(ownerId.get());
         long semesterWeek = weekResolver.semesterWeek(date, semesterMonday);
@@ -112,7 +138,7 @@ public class TimetableService {
 
         return formatDay(dayName(date.getDayOfWeek()) + " — моё расписание на "
                 + date.format(DATE) + "\nНеделя " + semesterWeek + " · "
-                + (week == WeekType.ODD ? "нечётная" : "чётная"), lessons);
+                + (week == WeekType.ODD ? "нечётная" : "чётная"), lessons, userId, date);
     }
 
     public List<Lesson> lessonsForDate(long userId, LocalDate date) {
@@ -133,15 +159,39 @@ public class TimetableService {
                 weekResolver.resolve(date, semesterMonday), semesterWeek);
     }
 
-    private String formatDay(String header, List<Lesson> lessons) {
+    private String formatDay(String header, List<Lesson> lessons, long userId, LocalDate date) {
         StringBuilder answer = new StringBuilder(header);
         if (lessons.isEmpty()) {
             return answer.append("\n\nПар нет.").toString();
         }
         for (Lesson lesson : lessons) {
             appendLesson(answer, lesson);
+            ZoneId groupZone = scheduleZone(userId);
+            ZoneId localZone = userZone(userId);
+            if (!groupZone.equals(localZone)) {
+                ZonedDateTime start = resolveGroupTime(date.atTime(lesson.startTime()), groupZone)
+                        .withZoneSameInstant(localZone);
+                ZonedDateTime end = resolveGroupTime(date.atTime(lesson.endTime()), groupZone)
+                        .withZoneSameInstant(localZone);
+                answer.append("\n   Местное время: ")
+                        .append(start.format(DATE)).append(' ')
+                        .append(start.format(TIME)).append("–").append(end.format(TIME));
+                if (!start.toLocalDate().equals(end.toLocalDate()))
+                    answer.append(" (").append(end.format(DATE)).append(')');
+            }
         }
         return answer.toString();
+    }
+
+    private ZonedDateTime resolveGroupTime(LocalDateTime local, ZoneId zone) {
+        var rules = zone.getRules();
+        var offsets = rules.getValidOffsets(local);
+        if (offsets.isEmpty()) {
+            // A skipped wall-clock time means the first real minute after the gap.
+            return rules.getTransition(local).getDateTimeAfter().atZone(zone);
+        }
+        // When clocks repeat, use the earlier occurrence.
+        return ZonedDateTime.ofLocal(local, zone, offsets.getFirst());
     }
 
     public String describeTemplateDay(long userId, DayOfWeek day) {
@@ -180,6 +230,12 @@ public class TimetableService {
                     answer.append("\n   🗓 ").append(weeks);
                 }
             }
+        }
+        ZoneId groupZone = scheduleZone(userId);
+        if (!groupZone.equals(userZone(userId))) {
+            answer.append("\n\nВремя здесь указано по часовому поясу расписания (")
+                    .append(groupZone)
+                    .append("). Местное время для конкретной даты смотри в «Сегодня».");
         }
         return answer.toString();
     }
@@ -227,13 +283,17 @@ public class TimetableService {
                 .flatMap(ownerId -> repository.findById(ownerId, id));
     }
 
+    @Transactional
     public boolean deleteLesson(long userId, long id) {
-        return repository.findOwnerId(userId)
-                .map(ownerId -> repository.deleteLesson(ownerId, id))
-                .orElse(false);
+        if (!canEdit(userId)) return false;
+        boolean deleted = repository.findOwnerId(userId)
+                .map(ownerId -> repository.deleteLesson(ownerId, id)).orElse(false);
+        if (deleted) groups.recordChange(userId, "Пара удалена из общего расписания.");
+        return deleted;
     }
 
     public void beginLessonEntry(long userId, DayOfWeek day, WeekType weekType) {
+        if (!canEdit(userId)) return;
         repository.findOwnerId(userId).ifPresent(ownerId -> drafts.save(userId,
                 new LessonDraft(day, repository.findWeekMode(ownerId) == WeekMode.COMMON
                         ? WeekType.EVERY : weekType)));
@@ -249,6 +309,10 @@ public class TimetableService {
         if (ownerId.isEmpty()) {
             drafts.delete(userId);
             return "У тебя пока нет доступа к этому расписанию.";
+        }
+        if (!canEdit(userId)) {
+            drafts.delete(userId);
+            return "Изменять расписание может только староста или редактор.";
         }
         Optional<LessonDraft> draft = drafts.findByUserId(userId);
         if (draft.isEmpty()) {
@@ -289,6 +353,8 @@ public class TimetableService {
                 ? WeekType.EVERY : selected.weekType();
         repository.insertLesson(ownerId.get(), selected.dayOfWeek(), selectedWeek, start,
                 end, subject, room);
+        groups.recordChange(userId, "В общее расписание добавлена пара: "
+                + dayName(selected.dayOfWeek()) + ", " + start.format(TIME) + " — " + subject + ".");
         drafts.delete(userId);
         return "Пара добавлена в расписание: " + dayName(selected.dayOfWeek())
                 + ", " + start.format(TIME) + "–" + end.format(TIME) + " — " + subject

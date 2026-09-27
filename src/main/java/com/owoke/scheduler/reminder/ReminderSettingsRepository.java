@@ -72,27 +72,36 @@ public class ReminderSettingsRepository {
                 minutes, userId);
     }
 
+    public void setLead(long userId, int minutes) {
+        get(userId);
+        jdbc.update("UPDATE reminder_settings SET lead_minutes = ? WHERE user_id = ?",
+                minutes, userId);
+    }
+
     public void setEstimate(long userId, int minutes) {
         get(userId);
         jdbc.update("UPDATE reminder_settings SET estimate_minutes = ? WHERE user_id = ?",
                 minutes, userId);
     }
 
-    public boolean wasSent(long userId, LocalDate date) {
+    public boolean wasSent(long userId, long scheduleId, LocalDate date,
+            ReminderKind kind) {
         Integer sent = jdbc.queryForObject("""
                 SELECT EXISTS(SELECT 1 FROM reminder_delivery
-                              WHERE user_id = ? AND schedule_date = ?)
-                """, Integer.class, userId, date.toString());
+                              WHERE user_id = ? AND schedule_id = ? AND schedule_date = ?
+                                AND kind = ?)
+                """, Integer.class, userId, scheduleId, date.toString(), kind.name());
         return sent != null && sent != 0;
     }
 
     @Transactional
-    public void markSent(long userId, LocalDate date) {
+    public void markSent(long userId, long scheduleId, LocalDate date,
+            ReminderKind kind) {
         String scheduleDate = date.toString();
         jdbc.update("""
-                INSERT OR IGNORE INTO reminder_delivery (user_id, schedule_date)
-                VALUES (?, ?)
-                """, userId, scheduleDate);
+                INSERT OR IGNORE INTO reminder_delivery (user_id, schedule_id, schedule_date, kind)
+                VALUES (?, ?, ?, ?)
+                """, userId, scheduleId, scheduleDate, kind.name());
         // Совместимость с существующим полем: оно хранит максимальную дату расписания.
         jdbc.update("""
                 UPDATE reminder_settings
@@ -100,6 +109,22 @@ public class ReminderSettingsRepository {
                                           THEN ? ELSE last_sent_date END
                 WHERE user_id = ?
                 """, scheduleDate, scheduleDate, userId);
+    }
+
+    /** Совместимость с прежним API для текущего активного расписания. */
+    public boolean wasSent(long userId, LocalDate date) {
+        Long scheduleId = jdbc.queryForObject("""
+                SELECT active_schedule_id FROM timetable_access WHERE user_id = ?
+                """, Long.class, userId);
+        return wasSent(userId, scheduleId, date, ReminderKind.CLASS);
+    }
+
+    /** Совместимость с прежним API для текущего активного расписания. */
+    public void markSent(long userId, LocalDate date) {
+        Long scheduleId = jdbc.queryForObject("""
+                SELECT active_schedule_id FROM timetable_access WHERE user_id = ?
+                """, Long.class, userId);
+        markSent(userId, scheduleId, date, ReminderKind.CLASS);
     }
 
     private ReminderSettings map(ResultSet rs, int rowNum) throws SQLException {
