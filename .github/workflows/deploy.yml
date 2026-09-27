@@ -95,9 +95,7 @@ jobs:
             test -s .env || { echo "На VPS нет настроенного .env" >&2; exit 1; }
             mkdir -p data
             chown -R 10001:10001 data
-            # Сначала собираем образ, пока старая версия бота продолжает работать.
-            docker compose build
-
+            # Сохраняем предыдущий образ до сборки: Compose может заменить его тег.
             old_container=$(docker compose ps -q bot || true)
             old_image=""
             image_ref=""
@@ -106,15 +104,27 @@ jobs:
               image_ref=$(docker inspect --format "{{.Config.Image}}" "$old_container")
             fi
             backup=""
+            backup_tmp=""
             rollback_tag="scheduler-bot:rollback-$(date -u +%Y%m%d-%H%M%S)"
             if [ -n "$old_image" ]; then
-              docker image tag "$old_image" "$rollback_tag"
+              if docker image inspect "$old_image" >/dev/null 2>&1; then
+                docker image tag "$old_image" "$rollback_tag"
+              else
+                # A previous build may have removed the image still used by the running container.
+                # Remove the runtime token from the local rollback image config.
+                docker commit --change "ENV SCHEDULER_BOT_TOKEN=" "$old_container" "$rollback_tag" >/dev/null
+              fi
             fi
+            # Собираем новый образ, пока старая версия бота продолжает работать.
+            docker compose build
 
             rollback() {
               docker compose stop bot >/dev/null 2>&1 || true
+              if [ -n "$backup_tmp" ]; then
+                rm -f "$backup_tmp"
+              fi
               if [ -n "$backup" ] && [ -f "$backup" ]; then
-                cp -p "$backup" data/scheduler.db
+                mv -f "$backup" data/scheduler.db
               fi
               if [ -n "$old_image" ]; then
                 docker image tag "$rollback_tag" "$image_ref"
@@ -122,12 +132,15 @@ jobs:
               fi
             }
 
+            trap rollback EXIT
             docker compose stop bot
             if [ -f data/scheduler.db ]; then
-              backup="data/scheduler-backup-$(date -u +%Y%m%d-%H%M%S).db"
-              cp -p data/scheduler.db "$backup"
+              backup_tmp="data/scheduler-backup-$(date -u +%Y%m%d-%H%M%S).db.tmp"
+              cp -p data/scheduler.db "$backup_tmp"
+              mv "$backup_tmp" "${backup_tmp%.tmp}"
+              backup="${backup_tmp%.tmp}"
+              backup_tmp=""
             fi
-            trap rollback EXIT
             docker compose up -d --no-build
             started=false
             attempt=0
@@ -148,5 +161,8 @@ jobs:
               exit 1
             fi
             trap - EXIT
+            if [ -n "$old_image" ]; then
+              docker image rm "$rollback_tag" >/dev/null 2>&1 || true
+            fi
             docker compose ps
           '
